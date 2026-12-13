@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="fa" dir="rtl">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#101827"><title>پنل مدیریت Time Book</title>
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <style>
+    :root{color-scheme:dark;--bg:#0b1220;--panel:#131e30;--line:#26364d;--muted:#9aabc2;--text:#f2f6fc;--accent:#5d9cff;--green:#32c48d;--amber:#f3b84b}
+    *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font-family:Tahoma,Arial,sans-serif;font-size:14px}
+    .wrap{max-width:760px;margin:auto;padding:18px 14px 40px}.top{display:flex;justify-content:space-between;align-items:center;margin-bottom:18px}.brand{font-size:20px;font-weight:800}.sub{color:var(--muted);font-size:12px;margin-top:5px}
+    .pill{border:1px solid var(--line);border-radius:20px;padding:7px 10px;color:var(--green);font-size:11px}
+    .stats{display:grid;grid-template-columns:repeat(2,1fr);gap:10px;margin-bottom:18px}.stat,.panel,.item{background:var(--panel);border:1px solid var(--line);border-radius:15px}.stat{padding:14px}.stat span{color:var(--muted);font-size:12px}.stat b{display:block;font-size:25px;margin-top:7px}
+    .panel{padding:13px;margin-bottom:14px}.filters{display:flex;gap:8px}.filters input,.filters select{min-width:0;width:100%;background:#0d1727;color:var(--text);border:1px solid var(--line);border-radius:10px;padding:12px;font:inherit;outline:none}
+    .list{display:grid;gap:10px}.item{padding:13px}.itemhead{display:flex;justify-content:space-between;gap:10px;align-items:center}.code{font-weight:bold;color:#8bb8ff}.name{font-size:15px;font-weight:bold;margin:8px 0}.meta{color:var(--muted);font-size:12px;line-height:1.9}.desc{line-height:1.8;margin:9px 0;white-space:pre-wrap;overflow-wrap:anywhere}.actions{display:flex;gap:8px;margin-top:10px}.actions select{flex:1;background:#0d1727;color:var(--text);border:1px solid var(--line);border-radius:9px;padding:9px;font:inherit}
+    .empty,.error{padding:22px;text-align:center;color:var(--muted)}.error{color:#ff9b9b}.refresh{border:0;border-radius:10px;background:var(--accent);color:white;padding:9px 12px;font:inherit}
+    @media(min-width:600px){.stats{grid-template-columns:repeat(4,1fr)}}
+  </style>
+</head>
+<body><main class="wrap">
+  <header class="top"><div><div class="brand">Time Book</div><div class="sub">پنل مدیریت درخواست‌ها</div></div><span class="pill">مدیریت امن</span></header>
+  <section class="panel" id="adminPanel">
+    <div class="itemhead"><strong>مدیریت ادمین‌ها</strong><span class="pill">فقط مالک اصلی</span></div>
+    <p class="meta">افزودن یا حذف مدیر بدون تغییر کد و Deploy مجدد.</p>
+    <div class="filters"><input id="newAdminId" inputmode="numeric" placeholder="شناسه عددی تلگرام مدیر جدید"><button class="refresh" id="addAdmin">افزودن</button></div>
+    <div id="adminList" class="list" style="margin-top:12px"><div class="empty">در حال دریافت فهرست مدیران…</div></div>
+  </section>
+  <section class="stats">
+    <div class="stat"><span>کل درخواست‌ها</span><b id="total">—</b></div>
+    <div class="stat"><span>جدید</span><b id="new">—</b></div>
+    <div class="stat"><span>در حال بررسی</span><b id="reviewing">—</b></div>
+    <div class="stat"><span>انجام‌شده</span><b id="done">—</b></div>
+  </section>
+  <section class="panel"><div class="filters"><input id="q" placeholder="جست‌وجو با کد، نام یا شماره"><select id="filter"><option value="">همه وضعیت‌ها</option><option value="new">جدید</option><option value="reviewing">در حال بررسی</option><option value="done">انجام‌شده</option><option value="cancelled">لغوشده</option></select></div></section>
+  <div class="top"><strong>درخواست‌ها</strong><button class="refresh" id="refresh">به‌روزرسانی</button></div>
+  <section id="list" class="list"><div class="empty">در حال دریافت اطلاعات…</div></section>
+</main>
+<script>
+(() => {
+  const tg = window.Telegram?.WebApp;
+  if (tg) { tg.ready(); tg.expand(); }
+  const initData = tg?.initData || '';
+  const labels = {new:'جدید', reviewing:'در حال بررسی', done:'انجام‌شده', cancelled:'لغوشده'};
+  const headers = {'X-Telegram-Init-Data': initData};
+  const $ = id => document.getElementById(id);
+  async function api(url, options={}) {
+    const r = await fetch(url, { ...options, headers: {...headers, ...(options.headers||{})} });
+    if (!r.ok) { const msg = await r.text(); throw new Error(r.status===401 ? 'دسترسی مدیر تأیید نشد. پنل را از داخل تلگرام باز کن.' : (msg || 'خطا در دریافت اطلاعات.')); }
+    return r.json();
+  }
+  async function loadAdmins() {
+    const box = $('adminList');
+    try {
+      const data = await api('/api/admin/admins');
+      if (!data.can_manage) { $('adminPanel').style.display = 'none'; return; }
+      if (!data.items.length) { box.innerHTML = '<div class="empty">مدیری ثبت نشده است.</div>'; return; }
+      box.innerHTML = data.items.map(a => `<article class="item"><div class="itemhead"><strong>${a.role==='owner'?'مالک اصلی':'مدیر'}</strong><span class="code">${a.user_id}</span></div>${a.role==='owner' ? '<div class="meta">مالک اصلی قابل حذف نیست.</div>' : `<div class="actions"><button class="refresh remove-admin" data-id="${a.user_id}" style="background:#b94b55">حذف مدیر</button></div>`}</article>`).join('');
+      box.querySelectorAll('.remove-admin').forEach(btn => btn.addEventListener('click', async () => {
+        if (!confirm('این مدیر حذف شود؟')) return;
+        try { await api('/api/admin/admins/'+btn.dataset.id, {method:'DELETE'}); await loadAdmins(); }
+        catch(e) { alert(e.message); }
+      }));
+    } catch(e) { box.innerHTML = `<div class="error">${esc(e.message)}</div>`; }
+  }
+  $('addAdmin').addEventListener('click', async () => {
+    const value = $('newAdminId').value.trim();
+    if (!/^\d{5,15}$/.test(value)) { alert('شناسه عددی معتبر وارد کن.'); return; }
+    try { await api('/api/admin/admins', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({user_id:value})}); $('newAdminId').value=''; await loadAdmins(); }
+    catch(e) { alert(e.message); }
+  });
+
+  async function load() {
+    $('list').innerHTML = '<div class="empty">در حال بارگذاری…</div>';
+    try {
+      const [s, data] = await Promise.all([
+        api('/api/admin/stats'),
+        api('/api/admin/requests?q='+encodeURIComponent($('q').value)+'&status='+encodeURIComponent($('filter').value))
+      ]);
+      $('total').textContent=s.total; $('new').textContent=s.counts.new; $('reviewing').textContent=s.counts.reviewing; $('done').textContent=s.counts.done;
+      if (!data.items.length) { $('list').innerHTML='<div class="empty">درخواستی پیدا نشد.</div>'; return; }
+      $('list').innerHTML = data.items.map(x => `<article class="item">
+        <div class="itemhead"><span class="code">TB-${String(x.id).padStart(5,'0')}</span><span class="pill">${labels[x.status]||x.status}</span></div>
+        <div class="name">${esc(x.full_name)}</div>
+        <div class="meta">${esc(x.phone)} · ${esc(x.category)}<br>${esc(new Date(x.created_at).toLocaleString('fa-IR'))}</div>
+        <div class="desc">${esc(x.description)}</div>
+        <div class="actions"><select data-id="${x.id}" aria-label="تغییر وضعیت">${Object.entries(labels).map(([k,v])=>`<option value="${k}" ${x.status===k?'selected':''}>${v}</option>`).join('')}</select></div>
+      </article>`).join('');
+      document.querySelectorAll('select[data-id]').forEach(el => el.addEventListener('change', async () => {
+        try { await api('/api/admin/requests/'+el.dataset.id+'/status', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({status:el.value})}); await load(); }
+        catch(e) { alert(e.message); }
+      }));
+    } catch(e) { $('list').innerHTML='<div class="error">'+esc(e.message)+'</div>'; }
+  }
+  function esc(v){return String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
+  $('refresh').addEventListener('click',load); $('filter').addEventListener('change',load);
+  loadAdmins();
+  let timer; $('q').addEventListener('input',()=>{clearTimeout(timer);timer=setTimeout(load,300)});
+  load();
+})();
+</script></body></html>
