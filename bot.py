@@ -576,7 +576,7 @@ async def api_public_slots(request: web.Request):
     service = get_service(service_key)
     if not service:
         raise web.HTTPBadRequest(text='خدمت انتخاب‌شده معتبر نیست.')
-    if not re.fullmatch(r'14\\d{2}/\\d{2}/\\d{2}', raw_date):
+    if not re.fullmatch(r'14\d{2}/\d{2}/\d{2}', raw_date):
         raise web.HTTPBadRequest(text='تاریخ را به شکل ۱۴۰۵/۰۹/۲۲ وارد کن.')
     try:
         jd = jdatetime.date(*map(int, raw_date.split('/')))
@@ -607,6 +607,8 @@ async def api_public_booking(request: web.Request):
         body = await request.json()
     except Exception:
         raise web.HTTPBadRequest(text='اطلاعات ارسالی معتبر نیست.')
+    if not isinstance(body, dict):
+        raise web.HTTPBadRequest(text='ساختار اطلاعات ارسالی معتبر نیست.')
     if body.get('website', '').strip():
         return web.json_response({'ok': True})
     if body.get('consent') is not True:
@@ -629,7 +631,7 @@ async def api_public_booking(request: web.Request):
     service = get_service(service_key)
     if not service:
         raise web.HTTPBadRequest(text='خدمت انتخاب‌شده معتبر نیست.')
-    if not re.fullmatch(r'14\\d{2}/\\d{2}/\\d{2}', raw_date):
+    if not re.fullmatch(r'14\d{2}/\d{2}/\d{2}', raw_date):
         raise web.HTTPBadRequest(text='تاریخ شمسی معتبر نیست.')
     try:
         jd = jdatetime.date(*map(int, raw_date.split('/')))
@@ -667,9 +669,9 @@ async def api_public_booking(request: web.Request):
         raise web.HTTPConflict(text='این ساعت همین الان رزرو شد. زمان دیگری انتخاب کن.')
 
     message = (
-        f'نوبت جدید از وب Time Book\\nکد: TB-{request_id:05d}\\n'
-        f'نام: {full_name}\\nشماره: {phone}\\nخدمت: {service["title"]}\\n'
-        f'تاریخ: {jdate}\\nساعت: {minute_to_time(start)} تا {minute_to_time(start + duration)}'
+        f'نوبت جدید از وب Time Book\nکد: TB-{request_id:05d}\n'
+        f'نام: {full_name}\nشماره: {phone}\nخدمت: {service["title"]}\n'
+        f'تاریخ: {jdate}\nساعت: {minute_to_time(start)} تا {minute_to_time(start + duration)}'
     )
     bot = request.app['telegram'].bot
     for admin_id in active_admin_ids():
