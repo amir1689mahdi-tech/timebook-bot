@@ -1,0 +1,10 @@
+V5 changes
+==========
+- Retained V4 booking, Jalali date, admin Mini App, admin roles, Telegram webhook security,
+  duplicate update protection, appointment overlap triggers, and service-duration settings.
+- Added /readyz alongside /healthz.
+- Health endpoints now test database connectivity and return HTTP 503 when it fails.
+- Added PUBLIC_BASE_URL fallback for non-Render deployments.
+- Removed the hard-coded owner Telegram ID; OWNER_ID is now required from environment.
+- Added Render Blueprint, environment template, and external uptime-monitor setup notes.
+- Documented Render Free idle behavior, monthly instance-hour limits, and ephemeral SQLite storage.

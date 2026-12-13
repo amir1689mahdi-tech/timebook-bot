@@ -1,3 +1,6 @@
+"""Time Book dental reception bot (single dentist, experimental use only)."""
+from __future__ import annotations
+
 import asyncio
 import hashlib
 import hmac
@@ -7,9 +10,13 @@ import os
 import re
 import sqlite3
 import time
-from datetime import datetime, timezone
+from contextlib import contextmanager
+from datetime import datetime, timedelta
+from typing import Any
 from urllib.parse import parse_qsl
+from zoneinfo import ZoneInfo
 
+import jdatetime
 from aiohttp import web
 from dotenv import load_dotenv
 from telegram import (
@@ -26,31 +33,75 @@ BOT_TOKEN = os.getenv('BOT_TOKEN', '').strip()
 WEBHOOK_SECRET = os.getenv('WEBHOOK_SECRET', '').strip()
 WEBHOOK_PATH = os.getenv('WEBHOOK_PATH', 'timebook-webhook').strip().strip('/')
 DATABASE_PATH = os.getenv('DB_PATH', 'timebook.db')
-OWNER_ID = int(os.getenv('OWNER_ID', '7368827514'))
+OWNER_ID_RAW = os.getenv('OWNER_ID', '').strip()
+OWNER_ID = int(OWNER_ID_RAW) if OWNER_ID_RAW.isdigit() else 0
 LEGACY_ADMIN_IDS = {int(x.strip()) for x in os.getenv('ADMIN_IDS', '').split(',') if x.strip().isdigit()}
-BASE_URL = os.getenv('RENDER_EXTERNAL_URL', '').rstrip('/')
+BASE_URL = (os.getenv('RENDER_EXTERNAL_URL', '') or os.getenv('PUBLIC_BASE_URL', '')).rstrip('/')
 PORT = int(os.getenv('PORT', '10000'))
+TZ = ZoneInfo('Asia/Tehran')
+WORK_START = os.getenv('WORK_START', '09:00')
+WORK_END = os.getenv('WORK_END', '17:00')
+# Python weekday: Monday=0 ... Sunday=6. Iran work week: Saturday through Thursday.
+WORK_DAYS = {int(x) for x in os.getenv('WORK_DAYS', '5,6,0,1,2,3').split(',') if x.strip().isdigit()}
 
-if not BOT_TOKEN or not WEBHOOK_SECRET or not BASE_URL:
-    raise RuntimeError('BOT_TOKEN, WEBHOOK_SECRET and RENDER_EXTERNAL_URL are required.')
+if not BOT_TOKEN or not WEBHOOK_SECRET or not BASE_URL or OWNER_ID <= 0:
+    raise RuntimeError('BOT_TOKEN, WEBHOOK_SECRET, OWNER_ID and RENDER_EXTERNAL_URL (or PUBLIC_BASE_URL) are required.')
 if not re.fullmatch(r'[A-Za-z0-9_-]{1,256}', WEBHOOK_SECRET):
     raise RuntimeError('WEBHOOK_SECRET must contain only letters, numbers, _ or -.')
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s | %(levelname)s | %(name)s | %(message)s')
 log = logging.getLogger('timebook')
-CONSENT, NAME, PHONE, DESCRIPTION = range(4)
+CONSENT, NAME, PHONE, DESCRIPTION, APPOINTMENT_DATETIME, CONFIRM = range(6)
 VALID_STATUSES = {'new', 'reviewing', 'done', 'cancelled'}
 STATUS_FA = {'new': 'جدید', 'reviewing': 'در حال بررسی', 'done': 'انجام‌شده', 'cancelled': 'لغوشده'}
+APPOINTMENT_STATUSES = {'confirmed', 'cancelled'}
+APPOINTMENT_STATUS_FA = {'confirmed': 'رزروشده', 'cancelled': 'لغوشده'}
+
+SERVICES = {
+    'checkup': ('چکاپ', 15),
+    'cleaning': ('جرم‌گیری', 30),
+    'filling': ('ترمیم دندان', 45),
+    'root_canal': ('درمان ریشه', 60),
+    'extraction': ('کشیدن دندان', 45),
+    'orthodontics': ('ارتودنسی', 30),
+    'consultation': ('مشاوره دندان‌پزشکی', 15),
+    'pain': ('معاینه به‌دلیل درد دندان', 30),
+    'other': ('سایر درخواست‌های دندان‌پزشکی', 30),
+}
 
 
-def db():
-    conn = sqlite3.connect(DATABASE_PATH)
+class ClosingConnection(sqlite3.Connection):
+    def __exit__(self, exc_type, exc, tb):
+        result = super().__exit__(exc_type, exc, tb)
+        self.close()
+        return result
+
+
+def db() -> sqlite3.Connection:
+    conn = sqlite3.connect(DATABASE_PATH, timeout=20, factory=ClosingConnection)
     conn.row_factory = sqlite3.Row
+    conn.execute('PRAGMA foreign_keys=ON')
+    conn.execute('PRAGMA busy_timeout=20000')
     return conn
 
 
-def init_db():
+@contextmanager
+def transaction(immediate: bool = False):
+    conn = db()
+    try:
+        conn.execute('BEGIN IMMEDIATE' if immediate else 'BEGIN')
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def init_db() -> None:
     with db() as c:
+        c.execute('PRAGMA journal_mode=WAL')
         c.execute('''CREATE TABLE IF NOT EXISTS requests (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             telegram_user_id INTEGER NOT NULL,
@@ -76,15 +127,47 @@ def init_db():
             target_id INTEGER NOT NULL, action TEXT NOT NULL, created_at TEXT NOT NULL
         )''')
         c.execute('CREATE TABLE IF NOT EXISTS app_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
-        # Seed the owner every startup, but import legacy admins only once.
-        now = datetime.now(timezone.utc).isoformat(timespec='seconds')
+        c.execute('''CREATE TABLE IF NOT EXISTS services (
+            service_key TEXT PRIMARY KEY, title TEXT NOT NULL,
+            duration_min INTEGER NOT NULL CHECK(duration_min BETWEEN 5 AND 240),
+            enabled INTEGER NOT NULL DEFAULT 1
+        )''')
+        c.execute('''CREATE TABLE IF NOT EXISTS appointments (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            request_id INTEGER NOT NULL REFERENCES requests(id) ON DELETE RESTRICT,
+            jalali_date TEXT NOT NULL,
+            start_minute INTEGER NOT NULL,
+            end_minute INTEGER NOT NULL,
+            service_key TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'confirmed' CHECK(status IN ('confirmed','cancelled')),
+            created_at TEXT NOT NULL,
+            CHECK(end_minute > start_minute)
+        )''')
+        c.execute('CREATE INDEX IF NOT EXISTS idx_appointments_date_status ON appointments(jalali_date, status, start_minute, end_minute)')
+        c.execute('''CREATE TRIGGER IF NOT EXISTS prevent_appointment_overlap_insert
+            BEFORE INSERT ON appointments WHEN NEW.status='confirmed' AND EXISTS (
+                SELECT 1 FROM appointments a WHERE a.jalali_date=NEW.jalali_date AND a.status='confirmed'
+                AND NOT(a.end_minute<=NEW.start_minute OR a.start_minute>=NEW.end_minute)
+            ) BEGIN SELECT RAISE(ABORT, 'appointment_overlap'); END''')
+        c.execute('''CREATE TRIGGER IF NOT EXISTS prevent_appointment_overlap_update
+            BEFORE UPDATE OF jalali_date,start_minute,end_minute,status ON appointments
+            WHEN NEW.status='confirmed' AND EXISTS (
+                SELECT 1 FROM appointments a WHERE a.jalali_date=NEW.jalali_date AND a.status='confirmed' AND a.id<>NEW.id
+                AND NOT(a.end_minute<=NEW.start_minute OR a.start_minute>=NEW.end_minute)
+            ) BEGIN SELECT RAISE(ABORT, 'appointment_overlap'); END''')
+        c.execute('''CREATE TABLE IF NOT EXISTS telegram_updates (
+            update_id INTEGER PRIMARY KEY, received_at TEXT NOT NULL
+        )''')
+        now = datetime.now(TZ).isoformat(timespec='seconds')
         c.execute("INSERT OR IGNORE INTO admins(user_id, role, added_at, added_by) VALUES(?, 'owner', ?, ?)", (OWNER_ID, now, OWNER_ID))
         migrated = c.execute("SELECT 1 FROM app_meta WHERE key='legacy_admins_migrated'").fetchone()
         if not migrated:
             for legacy_id in LEGACY_ADMIN_IDS:
                 if legacy_id != OWNER_ID:
                     c.execute("INSERT OR IGNORE INTO admins(user_id, role, added_at, added_by) VALUES(?, 'admin', ?, ?)", (legacy_id, now, OWNER_ID))
-            c.execute("INSERT INTO app_meta(key, value) VALUES('legacy_admins_migrated', '1')")
+            c.execute("INSERT OR IGNORE INTO app_meta(key, value) VALUES('legacy_admins_migrated', '1')")
+        for key, (title, duration) in SERVICES.items():
+            c.execute('INSERT OR IGNORE INTO services(service_key,title,duration_min,enabled) VALUES(?,?,?,1)', (key, title, duration))
 
 
 def is_admin(user_id: int) -> bool:
@@ -98,23 +181,130 @@ def is_owner(user_id: int) -> bool:
     return bool(row and row['role'] == 'owner')
 
 
-def active_admin_ids():
+def active_admin_ids() -> list[int]:
     with db() as c:
         return [r['user_id'] for r in c.execute('SELECT user_id FROM admins').fetchall()]
 
 
-def classify_request(description: str) -> str:
-    text = description.casefold()
-    groups = {
-        'دندان‌پزشکی': ['دندان', 'لثه', 'ارتودنسی', 'عصب‌کشی'],
-        'پوست و مو': ['پوست', 'مو', 'جوش', 'ریزش مو'],
-        'چشم‌پزشکی': ['چشم', 'بینایی', 'عینک'],
-        'عمومی': ['سرماخوردگی', 'تب', 'سرفه', 'معاینه'],
-    }
-    for category, words in groups.items():
-        if any(word in text for word in words):
-            return category
-    return 'نیازمند بررسی پذیرش'
+def normalize_digits(value: str) -> str:
+    trans = str.maketrans('۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩', '01234567890123456789')
+    return value.translate(trans)
+
+
+def jalali_today() -> jdatetime.date:
+    return jdatetime.date.fromgregorian(date=datetime.now(TZ).date())
+
+
+def time_to_minute(value: str) -> int:
+    h, m = map(int, value.split(':'))
+    if h > 23 or m > 59:
+        raise ValueError('invalid time')
+    return h * 60 + m
+
+
+def minute_to_time(value: int) -> str:
+    return f'{value // 60:02d}:{value % 60:02d}'
+
+
+def parse_requested_datetime(raw: str) -> tuple[str, int] | None:
+    """Accept an explicit Jalali date and 24-hour time, e.g. 1405/09/22 15:00."""
+    raw = normalize_digits(raw.strip())
+    match = re.search(r'(?P<y>14\d{2})\s*[/.-]\s*(?P<m>\d{1,2})\s*[/.-]\s*(?P<d>\d{1,2})\s*(?:،|,|\s|ساعت\s*)(?P<h>\d{1,2})\s*:\s*(?P<mi>\d{2})', raw)
+    if not match:
+        return None
+    try:
+        date = jdatetime.date(int(match['y']), int(match['m']), int(match['d']))
+        minute = int(match['h']) * 60 + int(match['mi'])
+        if int(match['h']) > 23 or int(match['mi']) > 59:
+            return None
+        if date < jalali_today():
+            return None
+        return (f'{date.year:04d}/{date.month:02d}/{date.day:02d}', minute)
+    except ValueError:
+        return None
+
+
+def fallback_classify(description: str) -> dict[str, Any]:
+    t = description.casefold().replace('ي', 'ی').replace('ك', 'ک')
+    if any(w in t for w in ['برنامه نویسی', 'برنامه‌نویسی', 'کامپیوتر', 'بازی', 'فوتبال', 'آشپزی', 'سیاست']):
+        return {'in_scope': False, 'service_key': 'other', 'summary': ''}
+    rules = [
+        ('cleaning', ['جرم گیری', 'جرم‌گیری', 'جرمگیری', 'جرم دندان']),
+        ('root_canal', ['عصب کشی', 'عصب‌کشی', 'درمان ریشه']),
+        ('filling', ['ترمیم', 'پر کردن', 'پرکردن', 'پوسیدگی']),
+        ('extraction', ['کشیدن دندان', 'کشیدن دندون', 'دندان عقل']),
+        ('orthodontics', ['ارتودنسی', 'براکت']),
+        ('checkup', ['چکاپ', 'معاینه', 'بررسی دندان']),
+        ('consultation', ['مشاوره']),
+        ('pain', ['درد دندان', 'دندون درد', 'دندان درد', 'لثه درد']),
+    ]
+    for key, words in rules:
+        if any(w in t for w in words):
+            return {'in_scope': True, 'service_key': key, 'summary': description[:180]}
+    if any(w in t for w in ['دندان', 'دندون', 'لثه', 'دهان']):
+        return {'in_scope': True, 'service_key': 'other', 'summary': description[:180]}
+    return {'in_scope': False, 'service_key': 'other', 'summary': ''}
+
+
+def classify_dental_request(description: str) -> dict[str, Any]:
+    """Local rule-based classifier. It does not call an external AI service."""
+    return fallback_classify(description)
+
+
+def get_service(service_key: str) -> sqlite3.Row | None:
+    with db() as c:
+        return c.execute('SELECT * FROM services WHERE service_key=? AND enabled=1', (service_key,)).fetchone()
+
+
+def is_slot_free(jdate: str, start: int, duration: int) -> bool:
+    end = start + duration
+    with db() as c:
+        clash = c.execute('''SELECT 1 FROM appointments
+            WHERE jalali_date=? AND status='confirmed'
+            AND NOT(end_minute<=? OR start_minute>=?) LIMIT 1''', (jdate, start, end)).fetchone()
+    return clash is None
+
+
+def available_slots(jdate: str, duration: int, limit: int = 6) -> list[int]:
+    start_open, end_open = time_to_minute(WORK_START), time_to_minute(WORK_END)
+    results = []
+    for start in range(start_open, end_open - duration + 1, 15):
+        if is_slot_free(jdate, start, duration):
+            results.append(start)
+            if len(results) >= limit:
+                break
+    return results
+
+
+def validate_business_hours(jdate: str, start: int, duration: int) -> str | None:
+    try:
+        jd = jdatetime.date(*map(int, jdate.split('/')))
+    except ValueError:
+        return 'تاریخ معتبر نیست.'
+    if jd < jalali_today():
+        return 'تاریخ انتخابی گذشته است.'
+    if jd.weekday() not in WORK_DAYS:
+        return 'مطب در این روز تعطیل است.'
+    end = start + duration
+    if start < time_to_minute(WORK_START) or end > time_to_minute(WORK_END):
+        return f'ساعت کاری مطب {WORK_START} تا {WORK_END} است.'
+    if jd == jalali_today():
+        now = datetime.now(TZ)
+        current = now.hour * 60 + now.minute
+        if start <= current:
+            return 'این ساعت گذشته است. یک ساعت آینده انتخاب کن.'
+    return None
+
+
+def find_appointment_conflict(jdate: str, start: int, end: int, c: sqlite3.Connection | None = None):
+    own = c is None
+    conn = c or db()
+    try:
+        return conn.execute('''SELECT id FROM appointments WHERE jalali_date=? AND status='confirmed'
+            AND NOT(end_minute<=? OR start_minute>=?) LIMIT 1''', (jdate, start, end)).fetchone()
+    finally:
+        if own:
+            conn.close()
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -122,10 +312,11 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     buttons = [[InlineKeyboardButton('می‌پذیرم و ادامه می‌دهم', callback_data='consent_yes'),
                 InlineKeyboardButton('لغو', callback_data='consent_no')]]
     await update.message.reply_text(
-        'سلام. به سامانه پذیرش Time Book خوش آمدی.\n\n'
-        'برای ثبت درخواست، نام، شماره تماس و شرح کوتاه درخواست دریافت می‌شود و برای پیگیری در اختیار پذیرش قرار می‌گیرد.\n'
-        'این ربات تشخیص پزشکی یا توصیه درمانی ارائه نمی‌کند.\n\n'
-        'با ادامه، با ثبت این اطلاعات برای پیگیری درخواست موافقت می‌کنی؟',
+        'سلام. به پذیرش دندان‌پزشکی Time Book خوش آمدی.\n\n'
+        'این ربات فقط برای ثبت و مدیریت نوبت دندان‌پزشکی است و تشخیص یا توصیه درمانی نمی‌دهد. '
+        'در این نسخه، شرح درخواست با قواعد محلی دسته‌بندی می‌شود و به سرویس هوش مصنوعی خارجی ارسال نمی‌شود. '
+        'با این حال برای آزمایش فقط اطلاعات ساختگی وارد کن. '
+        'با ادامه، با ثبت نام، شماره تماس و درخواست برای پیگیری موافقت می‌کنی؟',
         reply_markup=InlineKeyboardMarkup(buttons))
     return CONSENT
 
@@ -134,14 +325,14 @@ async def consent_choice(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     await q.answer()
     if q.data == 'consent_no':
-        await q.edit_message_text('درخواست ثبت نشد. هر زمان خواستی می‌توانی دوباره /start را بزنی.')
+        await q.edit_message_text('درخواست ثبت نشد. هر زمان خواستی می‌توانی /start را بزنی.')
         return ConversationHandler.END
     await q.edit_message_text('لطفاً نام و نام خانوادگی خود را وارد کن:')
     return NAME
 
 
 async def receive_name(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    name = update.message.text.strip()
+    name = (update.message.text or '').strip()
     if not 3 <= len(name) <= 100:
         await update.message.reply_text('نام باید بین ۳ تا ۱۰۰ نویسه باشد. دوباره وارد کن:')
         return NAME
@@ -160,38 +351,112 @@ async def receive_phone(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return PHONE
         phone = contact.phone_number
     else:
-        phone = update.message.text.strip()
+        phone = (update.message.text or '').strip()
         digits = ''.join(ch for ch in phone if ch.isdigit())
         if not 8 <= len(digits) <= 15:
             await update.message.reply_text('شماره واردشده معتبر به نظر نمی‌رسد. دوباره وارد کن:')
             return PHONE
     context.user_data['phone'] = phone
-    await update.message.reply_text('حالا در یک پیام کوتاه توضیح بده برای چه موضوعی درخواست داری:',
+    await update.message.reply_text('در یک پیام کوتاه بگو برای چه خدمت دندان‌پزشکی نوبت می‌خواهی:',
         reply_markup=ReplyKeyboardRemove())
     return DESCRIPTION
 
 
 async def receive_description(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    description = update.message.text.strip()
-    if not 5 <= len(description) <= 1500:
-        await update.message.reply_text('شرح درخواست باید بین ۵ تا ۱۵۰۰ نویسه باشد. دوباره بنویس:')
+    description = (update.message.text or '').strip()
+    if not 5 <= len(description) <= 1200:
+        await update.message.reply_text('شرح درخواست باید بین ۵ تا ۱۲۰۰ نویسه باشد. دوباره بنویس:')
         return DESCRIPTION
+    try:
+        result = classify_dental_request(description)
+    except Exception:
+        log.exception('Local dental classification failed')
+        await update.message.reply_text('در دسته‌بندی درخواست خطایی رخ داد. دوباره تلاش کن.')
+        return DESCRIPTION
+    if not result['in_scope']:
+        context.user_data.clear()
+        await update.message.reply_text('این ربات فقط درخواست‌های مربوط به دندان‌پزشکی را می‌پذیرد. درخواستت ثبت نشد.', reply_markup=ReplyKeyboardRemove())
+        return ConversationHandler.END
+    service = get_service(result['service_key'])
+    if not service:
+        await update.message.reply_text('این خدمت فعلاً در فهرست پذیرش فعال نیست. با پذیرش تماس بگیر.')
+        return ConversationHandler.END
+    context.user_data['description'] = description
+    context.user_data['service_key'] = service['service_key']
+    context.user_data['service_title'] = service['title']
+    context.user_data['duration'] = service['duration_min']
+    today = jalali_today()
+    await update.message.reply_text(
+        f'درخواستت در دسته «{service["title"]}» قرار گرفت. مدت پیش‌فرض این خدمت {service["duration_min"]} دقیقه است.\n\n'
+        f'حالا تاریخ و ساعت دلخواهت را به شکل زیر بفرست:\n{today.year:04d}/{today.month:02d}/{today.day:02d} 15:00\n\n'
+        'تاریخ باید شمسی و ساعت ۲۴ ساعته باشد. زمان نوبت را سامانه با تقویم مطب بررسی می‌کند.')
+    return APPOINTMENT_DATETIME
+
+
+async def receive_appointment_datetime(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    raw = (update.message.text or '').strip()
+    parsed = parse_requested_datetime(raw)
+    if not parsed:
+        await update.message.reply_text('فرمت تاریخ و ساعت درست نیست. نمونه: ۱۴۰۵/۰۹/۲۲ ۱۵:۰۰')
+        return APPOINTMENT_DATETIME
+    jdate, start = parsed
+    duration = int(context.user_data['duration'])
+    if start % 15 != 0:
+        await update.message.reply_text('برای هماهنگی تقویم، ساعت را روی مضرب ۱۵ دقیقه انتخاب کن؛ مثل ۱۵:۰۰ یا ۱۵:۱۵.')
+        return APPOINTMENT_DATETIME
+    issue = validate_business_hours(jdate, start, duration)
+    if issue:
+        await update.message.reply_text(issue + '\nتاریخ و ساعت دیگری بفرست:')
+        return APPOINTMENT_DATETIME
+    if not is_slot_free(jdate, start, duration):
+        options = available_slots(jdate, duration, 6)
+        suggestion = '، '.join(minute_to_time(x) for x in options) if options else 'در این روز زمان آزادی پیدا نشد.'
+        await update.message.reply_text(f'این بازه با یک نوبت دیگر تداخل دارد. زمان‌های آزاد پیشنهادی همان روز: {suggestion}\nیک زمان دیگر بفرست:')
+        return APPOINTMENT_DATETIME
+    context.user_data['jalali_date'] = jdate
+    context.user_data['start_minute'] = start
+    context.user_data['end_minute'] = start + duration
+    await update.message.reply_text(
+        f'لطفاً اطلاعات نوبت را بررسی کن:\n\nخدمت: {context.user_data["service_title"]}\n'
+        f'تاریخ: {jdate}\nساعت: {minute_to_time(start)} تا {minute_to_time(start + duration)}\n\n'
+        'برای ثبت نهایی تأیید کن.',
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton('تأیید و ثبت نوبت', callback_data='booking_yes'),
+                                            InlineKeyboardButton('لغو', callback_data='booking_no')]]))
+    return CONFIRM
+
+
+async def confirm_appointment(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    if q.data == 'booking_no':
+        context.user_data.clear()
+        await q.edit_message_text('ثبت نوبت لغو شد.')
+        return ConversationHandler.END
     user = update.effective_user
-    name = context.user_data.get('full_name', 'ثبت‌نشده')
-    phone = context.user_data.get('phone', 'ثبت‌نشده')
-    category = classify_request(description)
-    created = datetime.now(timezone.utc).isoformat(timespec='seconds')
-    with db() as c:
-        cur = c.execute('''INSERT INTO requests
-            (telegram_user_id, username, full_name, phone, description, category, created_at, status)
-            VALUES (?, ?, ?, ?, ?, ?, ?, 'new')''',
-            (user.id, user.username, name, phone, description, category, created))
-        rid = cur.lastrowid
-    await update.message.reply_text(f'درخواستت ثبت شد.\n\nکد پیگیری: TB-{rid:05d}\nدسته‌بندی اولیه: {category}\n\n'
-        'این دسته‌بندی فقط برای مرتب‌سازی است و تشخیص پزشکی محسوب نمی‌شود.',
-        reply_markup=ReplyKeyboardRemove())
-    note = (f'درخواست جدید Time Book\nکد: TB-{rid:05d}\nنام: {name}\nشماره: {phone}\n'
-            f'دسته‌بندی: {category}\nشرح: {description}\nشناسه تلگرام: {user.id}')
+    data = context.user_data
+    jdate = data['jalali_date']
+    start = int(data['start_minute'])
+    end = int(data['end_minute'])
+    now = datetime.now(TZ).isoformat(timespec='seconds')
+    try:
+        with transaction(immediate=True) as c:
+            if find_appointment_conflict(jdate, start, end, c):
+                raise ValueError('conflict')
+            cur = c.execute('''INSERT INTO requests
+                (telegram_user_id, username, full_name, phone, description, category, created_at, status)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 'new')''',
+                (user.id, user.username, data['full_name'], data['phone'], data['description'], data['service_title'], now))
+            request_id = cur.lastrowid
+            c.execute('''INSERT INTO appointments(request_id,jalali_date,start_minute,end_minute,service_key,status,created_at)
+                VALUES(?,?,?,?,?,'confirmed',?)''',
+                (request_id, jdate, start, end, data['service_key'], now))
+    except (ValueError, sqlite3.IntegrityError):
+        await q.edit_message_text('این زمان همین الان رزرو شد و دیگر آزاد نیست. دوباره تاریخ و ساعت دیگری انتخاب کن.')
+        return APPOINTMENT_DATETIME
+    await q.edit_message_text(f'نوبت با موفقیت ثبت شد.\nکد پیگیری: TB-{request_id:05d}\nخدمت: {data["service_title"]}\nتاریخ: {jdate}\nساعت: {minute_to_time(start)} تا {minute_to_time(end)}')
+    note = (f'نوبت جدید Time Book\nکد: TB-{request_id:05d}\nنام: {data["full_name"]}\nشماره: {data["phone"]}\n'
+            f'خدمت: {data["service_title"]}\nتاریخ: {jdate}\nساعت: {minute_to_time(start)} تا {minute_to_time(end)}\n'
+            f'شرح: {data["description"]}\nشناسه تلگرام: {user.id}')
     for aid in active_admin_ids():
         try:
             await context.bot.send_message(aid, note)
@@ -203,13 +468,12 @@ async def receive_description(update: Update, context: ContextTypes.DEFAULT_TYPE
 
 async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data.clear()
-    await update.message.reply_text('فرایند ثبت درخواست لغو شد.', reply_markup=ReplyKeyboardRemove())
+    await update.message.reply_text('فرایند لغو شد.', reply_markup=ReplyKeyboardRemove())
     return ConversationHandler.END
 
 
 async def admin(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    uid = update.effective_user.id
-    if not is_admin(uid):
+    if not is_admin(update.effective_user.id):
         await update.message.reply_text('این بخش فقط برای مدیران فعال است.')
         return
     kb = [[InlineKeyboardButton('باز کردن پنل مدیریت', web_app=WebAppInfo(url=f'{BASE_URL}/admin'))]]
@@ -221,13 +485,11 @@ async def requests_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text('دسترسی غیرمجاز.')
         return
     with db() as c:
-        rows = c.execute('SELECT id, full_name, category, status, created_at FROM requests ORDER BY id DESC LIMIT 10').fetchall()
+        rows = c.execute('SELECT id, full_name, category, status FROM requests ORDER BY id DESC LIMIT 10').fetchall()
     if not rows:
         await update.message.reply_text('هنوز درخواستی ثبت نشده است.')
         return
-    lines = ['۱۰ درخواست آخر:']
-    for r in rows:
-        lines.append(f"TB-{r['id']:05d} | {r['full_name']} | {r['category']} | {STATUS_FA.get(r['status'], r['status'])}")
+    lines = ['۱۰ درخواست آخر:'] + [f"TB-{r['id']:05d} | {r['full_name']} | {r['category']} | {STATUS_FA.get(r['status'], r['status'])}" for r in rows]
     await update.message.reply_text('\n'.join(lines))
 
 
@@ -237,48 +499,85 @@ async def stats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     with db() as c:
         total = c.execute('SELECT COUNT(*) FROM requests').fetchone()[0]
-        new = c.execute("SELECT COUNT(*) FROM requests WHERE status='new'").fetchone()[0]
-        reviewing = c.execute("SELECT COUNT(*) FROM requests WHERE status='reviewing'").fetchone()[0]
-        done = c.execute("SELECT COUNT(*) FROM requests WHERE status='done'").fetchone()[0]
-    await update.message.reply_text(f'آمار Time Book\nکل درخواست‌ها: {total}\nجدید: {new}\nدر حال بررسی: {reviewing}\nانجام‌شده: {done}')
+        today = jalali_today()
+        day_count = c.execute("SELECT COUNT(*) FROM appointments WHERE jalali_date=? AND status='confirmed'", (f'{today.year:04d}/{today.month:02d}/{today.day:02d}',)).fetchone()[0]
+    await update.message.reply_text(f'آمار Time Book\nکل درخواست‌ها: {total}\nنوبت‌های امروز: {day_count}')
 
 
-async def require_owner(request):
+async def require_owner(request: web.Request):
     user = await require_admin(request)
     if not is_owner(user['id']):
         raise web.HTTPForbidden(text='فقط مالک اصلی می‌تواند مدیران را تغییر دهد.')
     return user
 
 
-async def api_admins(request):
+def validate_init_data(init_data: str):
+    if not init_data or len(init_data) > 8192:
+        return None
+    try:
+        parsed = parse_qsl(init_data, keep_blank_values=True, strict_parsing=True)
+        keys = [k for k, _ in parsed]
+        if len(keys) != len(set(keys)):
+            return None
+        pairs = dict(parsed)
+        received_hash = pairs.pop('hash', None)
+        pairs.pop('signature', None)
+        if not received_hash:
+            return None
+        check = '\n'.join(f'{k}={v}' for k, v in sorted(pairs.items()))
+        secret = hmac.new(b'WebAppData', BOT_TOKEN.encode(), hashlib.sha256).digest()
+        calculated = hmac.new(secret, check.encode(), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(calculated, received_hash):
+            return None
+        auth_date = int(pairs.get('auth_date', '0'))
+        age = int(time.time()) - auth_date
+        if age < -60 or age > 86400:
+            return None
+        user = json.loads(pairs.get('user', '{}'))
+        return user if isinstance(user, dict) else None
+    except (ValueError, TypeError, json.JSONDecodeError):
+        return None
+
+
+async def require_admin(request: web.Request):
+    user = validate_init_data(request.headers.get('X-Telegram-Init-Data', ''))
+    if not user or not isinstance(user.get('id'), int) or not is_admin(user['id']):
+        raise web.HTTPUnauthorized(text='دسترسی غیرمجاز')
+    return user
+
+
+async def admin_page(request: web.Request):
+    return web.FileResponse(os.path.join(os.path.dirname(__file__), 'admin.html'))
+
+
+async def api_admins(request: web.Request):
     user = await require_admin(request)
     with db() as c:
         rows = c.execute("SELECT user_id, role, added_at FROM admins ORDER BY CASE role WHEN 'owner' THEN 0 ELSE 1 END, added_at").fetchall()
     return web.json_response({'items': [dict(r) for r in rows], 'can_manage': is_owner(user['id'])})
 
 
-async def api_add_admin(request):
+async def api_add_admin(request: web.Request):
     actor = await require_owner(request)
     try:
         body = await request.json()
         target = int(str(body.get('user_id', '')).strip())
-    except (ValueError, TypeError, Exception):
+    except Exception:
         raise web.HTTPBadRequest(text='شناسه عددی معتبر وارد کن.')
     if target < 10000 or target > 999999999999999:
         raise web.HTTPBadRequest(text='شناسه عددی معتبر وارد کن.')
     if target == OWNER_ID:
         raise web.HTTPConflict(text='این شناسه از قبل مالک اصلی است.')
-    now = datetime.now(timezone.utc).isoformat(timespec='seconds')
-    with db() as c:
-        exists = c.execute('SELECT 1 FROM admins WHERE user_id=?', (target,)).fetchone()
-        if exists:
+    now = datetime.now(TZ).isoformat(timespec='seconds')
+    with transaction(immediate=True) as c:
+        if c.execute('SELECT 1 FROM admins WHERE user_id=?', (target,)).fetchone():
             raise web.HTTPConflict(text='این کاربر از قبل مدیر است.')
         c.execute("INSERT INTO admins(user_id, role, added_at, added_by) VALUES(?, 'admin', ?, ?)", (target, now, actor['id']))
         c.execute('INSERT INTO admin_audit(actor_id,target_id,action,created_at) VALUES(?,?,?,?)', (actor['id'], target, 'add', now))
     return web.json_response({'ok': True, 'user_id': target})
 
 
-async def api_remove_admin(request):
+async def api_remove_admin(request: web.Request):
     actor = await require_owner(request)
     try:
         target = int(request.match_info['uid'])
@@ -286,8 +585,8 @@ async def api_remove_admin(request):
         raise web.HTTPBadRequest(text='شناسه نامعتبر است.')
     if target == OWNER_ID:
         raise web.HTTPForbidden(text='مالک اصلی قابل حذف نیست.')
-    now = datetime.now(timezone.utc).isoformat(timespec='seconds')
-    with db() as c:
+    now = datetime.now(TZ).isoformat(timespec='seconds')
+    with transaction(immediate=True) as c:
         row = c.execute('SELECT role FROM admins WHERE user_id=?', (target,)).fetchone()
         if not row:
             raise web.HTTPNotFound(text='این مدیر پیدا نشد.')
@@ -298,53 +597,24 @@ async def api_remove_admin(request):
     return web.json_response({'ok': True, 'user_id': target})
 
 
-def validate_init_data(init_data: str):
-    if not init_data or len(init_data) > 8192:
-        return None
-    try:
-        pairs = dict(parse_qsl(init_data, keep_blank_values=True, strict_parsing=True))
-        received_hash = pairs.pop('hash', None)
-        if not received_hash:
-            return None
-        check = '\n'.join(f'{k}={v}' for k, v in sorted(pairs.items()))
-        secret = hmac.new(b'WebAppData', BOT_TOKEN.encode(), hashlib.sha256).digest()
-        calculated = hmac.new(secret, check.encode(), hashlib.sha256).hexdigest()
-        if not hmac.compare_digest(calculated, received_hash):
-            return None
-        auth_date = int(pairs.get('auth_date', '0'))
-        if abs(int(time.time()) - auth_date) > 86400:
-            return None
-        user = json.loads(pairs.get('user', '{}'))
-        return user if isinstance(user, dict) else None
-    except (ValueError, TypeError, json.JSONDecodeError):
-        return None
-
-
-async def require_admin(request):
-    user = validate_init_data(request.headers.get('X-Telegram-Init-Data', ''))
-    if not user or not isinstance(user.get('id'), int) or not is_admin(user['id']):
-        raise web.HTTPUnauthorized(text='دسترسی غیرمجاز')
-    return user
-
-
-async def admin_page(request):
-    return web.FileResponse(os.path.join(os.path.dirname(__file__), 'admin.html'))
-
-
-async def api_stats(request):
+async def api_stats(request: web.Request):
     await require_admin(request)
     with db() as c:
         total = c.execute('SELECT COUNT(*) FROM requests').fetchone()[0]
         counts = {s: c.execute('SELECT COUNT(*) FROM requests WHERE status=?', (s,)).fetchone()[0] for s in VALID_STATUSES}
-    return web.json_response({'total': total, 'counts': counts})
+        appt_total = c.execute("SELECT COUNT(*) FROM appointments WHERE status='confirmed'").fetchone()[0]
+        today = jalali_today()
+        today_s = f'{today.year:04d}/{today.month:02d}/{today.day:02d}'
+        today_count = c.execute("SELECT COUNT(*) FROM appointments WHERE status='confirmed' AND jalali_date=?", (today_s,)).fetchone()[0]
+    return web.json_response({'total': total, 'counts': counts, 'appointments': appt_total, 'today_appointments': today_count})
 
 
-async def api_requests(request):
+async def api_requests(request: web.Request):
     await require_admin(request)
     q = request.query.get('q', '').strip()[:100]
     status = request.query.get('status', '').strip()
     sql = 'SELECT * FROM requests WHERE 1=1'
-    args = []
+    args: list[Any] = []
     if q:
         sql += ' AND (CAST(id AS TEXT) LIKE ? OR full_name LIKE ? OR phone LIKE ? OR category LIKE ?)'
         args.extend([f'%{q}%'] * 4)
@@ -354,40 +624,121 @@ async def api_requests(request):
     sql += ' ORDER BY id DESC LIMIT 100'
     with db() as c:
         rows = c.execute(sql, args).fetchall()
-    items = []
-    for r in rows:
-        items.append({k: r[k] for k in r.keys()})
-    return web.json_response({'items': items, 'statuses': STATUS_FA})
+    return web.json_response({'items': [dict(r) for r in rows], 'statuses': STATUS_FA})
 
 
-async def api_update_status(request):
+async def api_update_status(request: web.Request):
     await require_admin(request)
-    rid = int(request.match_info['rid'])
     try:
+        rid = int(request.match_info['rid'])
         body = await request.json()
     except Exception:
         raise web.HTTPBadRequest(text='درخواست نامعتبر')
     status = body.get('status')
     if status not in VALID_STATUSES:
         raise web.HTTPBadRequest(text='وضعیت نامعتبر')
-    with db() as c:
+    with transaction(immediate=True) as c:
         cur = c.execute('UPDATE requests SET status=? WHERE id=?', (status, rid))
         if cur.rowcount == 0:
             raise web.HTTPNotFound(text='درخواست پیدا نشد')
+        if status == 'cancelled':
+            c.execute("UPDATE appointments SET status='cancelled' WHERE request_id=? AND status='confirmed'", (rid,))
     return web.json_response({'ok': True})
 
 
-async def health(request):
-    return web.json_response({'ok': True, 'service': 'timebook'})
+async def api_appointments(request: web.Request):
+    await require_admin(request)
+    date = request.query.get('date', '').strip()
+    with db() as c:
+        if date:
+            rows = c.execute('''SELECT a.*, r.full_name, r.phone, r.description, r.id AS request_code, s.title AS service_title
+                FROM appointments a JOIN requests r ON r.id=a.request_id
+                LEFT JOIN services s ON s.service_key=a.service_key
+                WHERE a.jalali_date=? ORDER BY a.start_minute LIMIT 200''', (date,)).fetchall()
+        else:
+            rows = c.execute('''SELECT a.*, r.full_name, r.phone, r.description, r.id AS request_code, s.title AS service_title
+                FROM appointments a JOIN requests r ON r.id=a.request_id
+                WHERE a.status='confirmed' ORDER BY a.jalali_date, a.start_minute LIMIT 200''').fetchall()
+    items = []
+    for row in rows:
+        item = dict(row)
+        item['start_time'] = minute_to_time(item['start_minute'])
+        item['end_time'] = minute_to_time(item['end_minute'])
+        items.append(item)
+    return web.json_response({'items': items})
 
 
-async def telegram_webhook(request):
+async def api_cancel_appointment(request: web.Request):
+    await require_admin(request)
+    try:
+        aid = int(request.match_info['aid'])
+    except ValueError:
+        raise web.HTTPBadRequest(text='شناسه نوبت نامعتبر است.')
+    with transaction(immediate=True) as c:
+        row = c.execute("SELECT request_id FROM appointments WHERE id=? AND status='confirmed'", (aid,)).fetchone()
+        if not row:
+            raise web.HTTPNotFound(text='نوبت فعال پیدا نشد.')
+        c.execute("UPDATE appointments SET status='cancelled' WHERE id=?", (aid,))
+        c.execute("UPDATE requests SET status='cancelled' WHERE id=?", (row['request_id'],))
+    return web.json_response({'ok': True})
+
+
+async def api_services(request: web.Request):
+    await require_admin(request)
+    with db() as c:
+        rows = c.execute('SELECT service_key,title,duration_min,enabled FROM services ORDER BY title').fetchall()
+    return web.json_response({'items': [dict(r) for r in rows]})
+
+
+async def api_update_service(request: web.Request):
+    await require_admin(request)
+    key = request.match_info['key']
+    try:
+        body = await request.json()
+        duration = int(body.get('duration_min'))
+    except Exception:
+        raise web.HTTPBadRequest(text='مدت زمان معتبر نیست.')
+    if not 5 <= duration <= 240:
+        raise web.HTTPBadRequest(text='مدت باید بین ۵ تا ۲۴۰ دقیقه باشد.')
+    with transaction(immediate=True) as c:
+        cur = c.execute('UPDATE services SET duration_min=? WHERE service_key=?', (duration, key))
+        if cur.rowcount == 0:
+            raise web.HTTPNotFound(text='خدمت پیدا نشد.')
+    return web.json_response({'ok': True})
+
+
+async def health(request: web.Request):
+    # Lightweight readiness endpoint. External uptime monitors can request this URL.
+    try:
+        with db() as c:
+            c.execute('SELECT 1').fetchone()
+        return web.json_response(
+            {'ok': True, 'service': 'timebook-dental', 'database': 'ok'},
+            headers={'Cache-Control': 'no-store'},
+        )
+    except Exception:
+        log.exception('Health check failed')
+        return web.json_response(
+            {'ok': False, 'service': 'timebook-dental', 'database': 'error'},
+            status=503, headers={'Cache-Control': 'no-store'},
+        )
+
+
+async def telegram_webhook(request: web.Request):
     if not hmac.compare_digest(request.headers.get('X-Telegram-Bot-Api-Secret-Token', ''), WEBHOOK_SECRET):
         raise web.HTTPUnauthorized()
     try:
         data = await request.json()
-        update = Update.de_json(data, request.app['telegram'].bot)
-        await request.app['telegram'].update_queue.put(update)
+        update_id = int(data.get('update_id', -1))
+        if update_id < 0:
+            raise ValueError('missing update_id')
+        received = datetime.now(TZ).isoformat(timespec='seconds')
+        with transaction(immediate=True) as c:
+            cur = c.execute('INSERT OR IGNORE INTO telegram_updates(update_id,received_at) VALUES(?,?)', (update_id, received))
+            c.execute('DELETE FROM telegram_updates WHERE received_at < ?', ((datetime.now(TZ) - timedelta(days=7)).isoformat(timespec='seconds'),))
+        if cur.rowcount:
+            update = Update.de_json(data, request.app['telegram'].bot)
+            await request.app['telegram'].update_queue.put(update)
     except Exception:
         log.exception('Invalid Telegram update')
         raise web.HTTPBadRequest()
@@ -396,7 +747,7 @@ async def telegram_webhook(request):
 
 async def main():
     init_db()
-    application = Application.builder().token(BOT_TOKEN).build()
+    application = Application.builder().token(BOT_TOKEN).concurrent_updates(False).build()
     conversation = ConversationHandler(
         entry_points=[CommandHandler('start', start)],
         states={
@@ -404,8 +755,10 @@ async def main():
             NAME: [MessageHandler(filters.TEXT & ~filters.COMMAND, receive_name)],
             PHONE: [MessageHandler(filters.CONTACT, receive_phone), MessageHandler(filters.TEXT & ~filters.COMMAND, receive_phone)],
             DESCRIPTION: [MessageHandler(filters.TEXT & ~filters.COMMAND, receive_description)],
+            APPOINTMENT_DATETIME: [MessageHandler(filters.TEXT & ~filters.COMMAND, receive_appointment_datetime)],
+            CONFIRM: [CallbackQueryHandler(confirm_appointment, pattern=r'^booking_(yes|no)$')],
         },
-        fallbacks=[CommandHandler('cancel', cancel)], allow_reentry=True)
+        fallbacks=[CommandHandler('cancel', cancel)], allow_reentry=True, per_chat=True, per_user=True)
     application.add_handler(conversation)
     application.add_handler(CommandHandler('admin', admin))
     application.add_handler(CommandHandler('requests', requests_cmd))
@@ -413,17 +766,23 @@ async def main():
 
     await application.initialize()
     await application.start()
+    # Do not drop pending updates on each restart; this can silently discard user messages.
     await application.bot.set_webhook(url=f'{BASE_URL}/{WEBHOOK_PATH}', secret_token=WEBHOOK_SECRET,
-                                      allowed_updates=Update.ALL_TYPES, drop_pending_updates=True)
+                                      allowed_updates=Update.ALL_TYPES, drop_pending_updates=False)
 
     app = web.Application(client_max_size=1024 * 1024)
     app['telegram'] = application
     app.router.add_get('/healthz', health)
+    app.router.add_get('/readyz', health)
     app.router.add_post(f'/{WEBHOOK_PATH}', telegram_webhook)
     app.router.add_get('/admin', admin_page)
     app.router.add_get('/api/admin/stats', api_stats)
     app.router.add_get('/api/admin/requests', api_requests)
     app.router.add_post('/api/admin/requests/{rid}/status', api_update_status)
+    app.router.add_get('/api/admin/appointments', api_appointments)
+    app.router.add_post('/api/admin/appointments/{aid}/cancel', api_cancel_appointment)
+    app.router.add_get('/api/admin/services', api_services)
+    app.router.add_post('/api/admin/services/{key}', api_update_service)
     app.router.add_get('/api/admin/admins', api_admins)
     app.router.add_post('/api/admin/admins', api_add_admin)
     app.router.add_delete('/api/admin/admins/{uid}', api_remove_admin)
@@ -431,7 +790,7 @@ async def main():
     await runner.setup()
     site = web.TCPSite(runner, '0.0.0.0', PORT)
     await site.start()
-    log.info('Time Book webhook and admin Mini App started on port %s', PORT)
+    log.info('Time Book dental webhook and admin Mini App started on port %s', PORT)
     try:
         await asyncio.Event().wait()
     finally:

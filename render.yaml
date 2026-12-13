@@ -1,0 +1,23 @@
+services:
+  - type: web
+    name: timebook-dental
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python bot.py
+    healthCheckPath: /healthz
+    envVars:
+      - key: BOT_TOKEN
+        sync: false
+      - key: WEBHOOK_SECRET
+        generateValue: true
+      - key: OWNER_ID
+        sync: false
+      - key: DB_PATH
+        value: timebook.db
+      - key: WORK_START
+        value: 09:00
+      - key: WORK_END
+        value: 17:00
+      - key: WORK_DAYS
+        value: 5,6,0,1,2,3
