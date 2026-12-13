@@ -8,3 +8,11 @@ V5 changes
 - Removed the hard-coded owner Telegram ID; OWNER_ID is now required from environment.
 - Added Render Blueprint, environment template, and external uptime-monitor setup notes.
 - Documented Render Free idle behavior, monthly instance-hour limits, and ephemeral SQLite storage.
+
+
+V5.1 — Fix Mini App admin authentication
+- Added /myid to reveal the caller's Telegram numeric ID.
+- Reconciles OWNER_ID with the admins table at every startup.
+- Re-imports ADMIN_IDS on startup so late environment changes take effect.
+- Adds safe server-side auth failure diagnostics without logging initData or tokens.
+- Improves Mini App guidance when opened outside Telegram or with invalid auth.

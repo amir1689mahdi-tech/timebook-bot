@@ -159,13 +159,16 @@ def init_db() -> None:
             update_id INTEGER PRIMARY KEY, received_at TEXT NOT NULL
         )''')
         now = datetime.now(TZ).isoformat(timespec='seconds')
-        c.execute("INSERT OR IGNORE INTO admins(user_id, role, added_at, added_by) VALUES(?, 'owner', ?, ?)", (OWNER_ID, now, OWNER_ID))
-        migrated = c.execute("SELECT 1 FROM app_meta WHERE key='legacy_admins_migrated'").fetchone()
-        if not migrated:
-            for legacy_id in LEGACY_ADMIN_IDS:
-                if legacy_id != OWNER_ID:
-                    c.execute("INSERT OR IGNORE INTO admins(user_id, role, added_at, added_by) VALUES(?, 'admin', ?, ?)", (legacy_id, now, OWNER_ID))
-            c.execute("INSERT OR IGNORE INTO app_meta(key, value) VALUES('legacy_admins_migrated', '1')")
+        # OWNER_ID is the authoritative owner configured in the hosting environment.
+        # Reconcile it on every startup so changing OWNER_ID also repairs an old DB.
+        c.execute("UPDATE admins SET role='admin' WHERE role='owner' AND user_id<>?", (OWNER_ID,))
+        c.execute("""INSERT INTO admins(user_id, role, added_at, added_by) VALUES(?, 'owner', ?, ?)
+                     ON CONFLICT(user_id) DO UPDATE SET role='owner'""", (OWNER_ID, now, OWNER_ID))
+        # Import configured legacy admins on every startup (INSERT OR IGNORE is safe).
+        # This also handles ADMIN_IDS being added after the first deployment.
+        for legacy_id in LEGACY_ADMIN_IDS:
+            if legacy_id != OWNER_ID:
+                c.execute("INSERT OR IGNORE INTO admins(user_id, role, added_at, added_by) VALUES(?, 'admin', ?, ?)", (legacy_id, now, OWNER_ID))
         for key, (title, duration) in SERVICES.items():
             c.execute('INSERT OR IGNORE INTO services(service_key,title,duration_min,enabled) VALUES(?,?,?,1)', (key, title, duration))
 
@@ -472,6 +475,19 @@ async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
     return ConversationHandler.END
 
 
+async def myid(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Show the caller's numeric Telegram ID for safe OWNER_ID configuration."""
+    user = update.effective_user
+    if not user:
+        return
+    await update.message.reply_text(
+        f'شناسه عددی تلگرام شما:\n`{user.id}`\n\n'
+        'اگر مالک مطب هستی، همین عدد را در متغیر OWNER_ID در تنظیمات Render قرار بده؛ '
+        'سپس سرویس را Deploy مجدد کن و دوباره /admin را اجرا کن.',
+        parse_mode='Markdown',
+    )
+
+
 async def admin(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update.effective_user.id):
         await update.message.reply_text('این بخش فقط برای مدیران فعال است.')
@@ -521,6 +537,7 @@ def validate_init_data(init_data: str):
             return None
         pairs = dict(parsed)
         received_hash = pairs.pop('hash', None)
+        # Telegram's HMAC validation excludes both hash and Ed25519 signature.
         pairs.pop('signature', None)
         if not received_hash:
             return None
@@ -528,21 +545,30 @@ def validate_init_data(init_data: str):
         secret = hmac.new(b'WebAppData', BOT_TOKEN.encode(), hashlib.sha256).digest()
         calculated = hmac.new(secret, check.encode(), hashlib.sha256).hexdigest()
         if not hmac.compare_digest(calculated, received_hash):
+            log.warning('Mini App authentication rejected: initData hash mismatch')
             return None
         auth_date = int(pairs.get('auth_date', '0'))
         age = int(time.time()) - auth_date
         if age < -60 or age > 86400:
+            log.warning('Mini App authentication rejected: auth_date outside allowed window')
             return None
         user = json.loads(pairs.get('user', '{}'))
         return user if isinstance(user, dict) else None
     except (ValueError, TypeError, json.JSONDecodeError):
+        log.warning('Mini App authentication rejected: malformed initData')
         return None
 
 
 async def require_admin(request: web.Request):
-    user = validate_init_data(request.headers.get('X-Telegram-Init-Data', ''))
-    if not user or not isinstance(user.get('id'), int) or not is_admin(user['id']):
-        raise web.HTTPUnauthorized(text='دسترسی غیرمجاز')
+    init_data = request.headers.get('X-Telegram-Init-Data', '')
+    user = validate_init_data(init_data)
+    if not user or not isinstance(user.get('id'), int):
+        if not init_data:
+            log.warning('Mini App request has no initData; open the panel inside Telegram')
+        raise web.HTTPUnauthorized(text='اطلاعات هویت تلگرام دریافت یا تأیید نشد. پنل را از داخل تلگرام باز کن.')
+    if not is_admin(user['id']):
+        log.warning('Mini App user is authenticated but is not in admins table (user_id=%s)', user['id'])
+        raise web.HTTPUnauthorized(text='این حساب تلگرام در فهرست مدیران ثبت نشده است.')
     return user
 
 
@@ -760,6 +786,7 @@ async def main():
         },
         fallbacks=[CommandHandler('cancel', cancel)], allow_reentry=True, per_chat=True, per_user=True)
     application.add_handler(conversation)
+    application.add_handler(CommandHandler('myid', myid))
     application.add_handler(CommandHandler('admin', admin))
     application.add_handler(CommandHandler('requests', requests_cmd))
     application.add_handler(CommandHandler('stats', stats_cmd))
