@@ -554,6 +554,137 @@ async def admin_page(request: web.Request):
     )
 
 
+
+async def booking_page(request: web.Request):
+    return web.FileResponse(
+        os.path.join(os.path.dirname(__file__), 'booking.html'),
+        headers={'Cache-Control': 'no-store, no-cache, must-revalidate, max-age=0', 'Pragma': 'no-cache'},
+    )
+
+
+async def api_public_services(request: web.Request):
+    with db() as c:
+        rows = c.execute(
+            'SELECT service_key,title,duration_min FROM services WHERE enabled=1 ORDER BY title'
+        ).fetchall()
+    return web.json_response({'items': [dict(r) for r in rows]})
+
+
+async def api_public_slots(request: web.Request):
+    service_key = request.query.get('service', '').strip()
+    raw_date = normalize_digits(request.query.get('date', '').strip())
+    service = get_service(service_key)
+    if not service:
+        raise web.HTTPBadRequest(text='خدمت انتخاب‌شده معتبر نیست.')
+    if not re.fullmatch(r'14\\d{2}/\\d{2}/\\d{2}', raw_date):
+        raise web.HTTPBadRequest(text='تاریخ را به شکل ۱۴۰۵/۰۹/۲۲ وارد کن.')
+    try:
+        jd = jdatetime.date(*map(int, raw_date.split('/')))
+    except ValueError:
+        raise web.HTTPBadRequest(text='تاریخ معتبر نیست.')
+    normalized_date = f'{jd.year:04d}/{jd.month:02d}/{jd.day:02d}'
+    issue = validate_business_hours(normalized_date, time_to_minute(WORK_START), int(service['duration_min']))
+    if issue and ('تعطیل' in issue or 'گذشته' in issue):
+        return web.json_response({'items': [], 'message': issue})
+    slots = []
+    for start in range(time_to_minute(WORK_START), time_to_minute(WORK_END) - int(service['duration_min']) + 1, 15):
+        if not validate_business_hours(normalized_date, start, int(service['duration_min'])) and is_slot_free(normalized_date, start, int(service['duration_min'])):
+            slots.append(minute_to_time(start))
+    return web.json_response({'items': slots})
+
+
+async def api_public_booking(request: web.Request):
+    now_epoch = time.time()
+    ip = request.remote or 'unknown'
+    attempts = request.app['public_booking_attempts']
+    recent = [t for t in attempts.get(ip, []) if now_epoch - t < 3600]
+    if len(recent) >= 5:
+        raise web.HTTPTooManyRequests(text='تعداد درخواست‌ها زیاد است. یک ساعت دیگر دوباره تلاش کن.')
+    recent.append(now_epoch)
+    attempts[ip] = recent
+
+    try:
+        body = await request.json()
+    except Exception:
+        raise web.HTTPBadRequest(text='اطلاعات ارسالی معتبر نیست.')
+    if body.get('website', '').strip():
+        return web.json_response({'ok': True})
+    if body.get('consent') is not True:
+        raise web.HTTPBadRequest(text='برای ثبت نوبت باید با شرایط ثبت اطلاعات موافقت کنی.')
+
+    full_name = str(body.get('full_name', '')).strip()
+    phone = normalize_digits(str(body.get('phone', '')).strip())
+    digits = ''.join(ch for ch in phone if ch.isdigit())
+    description = str(body.get('description', '')).strip()
+    service_key = str(body.get('service_key', '')).strip()
+    raw_date = normalize_digits(str(body.get('jalali_date', '')).strip())
+    raw_time = normalize_digits(str(body.get('start_time', '')).strip())
+
+    if not 3 <= len(full_name) <= 100:
+        raise web.HTTPBadRequest(text='نام باید بین ۳ تا ۱۰۰ نویسه باشد.')
+    if not 8 <= len(digits) <= 15:
+        raise web.HTTPBadRequest(text='شماره تماس معتبر نیست.')
+    if len(description) > 300:
+        raise web.HTTPBadRequest(text='توضیحات حداکثر ۳۰۰ نویسه باشد.')
+    service = get_service(service_key)
+    if not service:
+        raise web.HTTPBadRequest(text='خدمت انتخاب‌شده معتبر نیست.')
+    if not re.fullmatch(r'14\\d{2}/\\d{2}/\\d{2}', raw_date):
+        raise web.HTTPBadRequest(text='تاریخ شمسی معتبر نیست.')
+    try:
+        jd = jdatetime.date(*map(int, raw_date.split('/')))
+        start = time_to_minute(raw_time)
+    except ValueError:
+        raise web.HTTPBadRequest(text='تاریخ یا ساعت معتبر نیست.')
+    jdate = f'{jd.year:04d}/{jd.month:02d}/{jd.day:02d}'
+    duration = int(service['duration_min'])
+    if start % 15:
+        raise web.HTTPBadRequest(text='ساعت باید روی فاصله‌های ۱۵ دقیقه‌ای باشد.')
+    issue = validate_business_hours(jdate, start, duration)
+    if issue:
+        raise web.HTTPBadRequest(text=issue)
+
+    now = datetime.now(TZ).isoformat(timespec='seconds')
+    note = description or 'ثبت نوبت از طریق وب'
+    try:
+        with transaction(immediate=True) as c:
+            if find_appointment_conflict(jdate, start, start + duration, c):
+                raise ValueError('conflict')
+            cur = c.execute(
+                '''INSERT INTO requests
+                (telegram_user_id, username, full_name, phone, description, category, created_at, status)
+                VALUES (0, NULL, ?, ?, ?, ?, ?, 'new')''',
+                (full_name, phone, note, service['title'], now),
+            )
+            request_id = cur.lastrowid
+            c.execute(
+                '''INSERT INTO appointments
+                (request_id,jalali_date,start_minute,end_minute,service_key,status,created_at)
+                VALUES(?,?,?,?,?,'confirmed',?)''',
+                (request_id, jdate, start, start + duration, service_key, now),
+            )
+    except (ValueError, sqlite3.IntegrityError):
+        raise web.HTTPConflict(text='این ساعت همین الان رزرو شد. زمان دیگری انتخاب کن.')
+
+    message = (
+        f'نوبت جدید از وب Time Book\\nکد: TB-{request_id:05d}\\n'
+        f'نام: {full_name}\\nشماره: {phone}\\nخدمت: {service["title"]}\\n'
+        f'تاریخ: {jdate}\\nساعت: {minute_to_time(start)} تا {minute_to_time(start + duration)}'
+    )
+    bot = request.app['telegram'].bot
+    for admin_id in active_admin_ids():
+        try:
+            await bot.send_message(admin_id, message)
+        except Exception:
+            log.exception('Could not notify admin %s about web booking', admin_id)
+
+    return web.json_response({
+        'ok': True, 'code': f'TB-{request_id:05d}', 'service': service['title'],
+        'date': jdate, 'start_time': minute_to_time(start),
+        'end_time': minute_to_time(start + duration),
+    }, status=201)
+
+
 async def api_admins(request: web.Request):
     user = await require_admin(request)
     with db() as c:
@@ -794,6 +925,11 @@ async def main():
     app.router.add_get('/healthz', health)
     app.router.add_get('/readyz', health)
     app.router.add_post(f'/{WEBHOOK_PATH}', telegram_webhook)
+    app['public_booking_attempts'] = {}
+    app.router.add_get('/booking', booking_page)
+    app.router.add_get('/api/public/services', api_public_services)
+    app.router.add_get('/api/public/slots', api_public_slots)
+    app.router.add_post('/api/public/bookings', api_public_booking)
     app.router.add_get('/admin', admin_page)
     app.router.add_get('/api/admin/stats', api_stats)
     app.router.add_get('/api/admin/requests', api_requests)
