@@ -13,16 +13,16 @@ import time
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from typing import Any
-from urllib.parse import parse_qsl
 from zoneinfo import ZoneInfo
 
 import jdatetime
 from aiohttp import web
 from dotenv import load_dotenv
 from telegram import (
-    Update, KeyboardButton, ReplyKeyboardMarkup, ReplyKeyboardRemove,
+    Update, BotCommand, KeyboardButton, ReplyKeyboardMarkup, ReplyKeyboardRemove,
     InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo,
 )
+from auth import validate_init_data as validate_telegram_init_data
 from telegram.ext import (
     Application, CommandHandler, MessageHandler, CallbackQueryHandler,
     ConversationHandler, ContextTypes, filters,
@@ -481,10 +481,9 @@ async def myid(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not user:
         return
     await update.message.reply_text(
-        f'شناسه عددی تلگرام شما:\n`{user.id}`\n\n'
+        f'شناسه عددی تلگرام شما:\n{user.id}\n\n'
         'اگر مالک مطب هستی، همین عدد را در متغیر OWNER_ID در تنظیمات Render قرار بده؛ '
-        'سپس سرویس را Deploy مجدد کن و دوباره /admin را اجرا کن.',
-        parse_mode='Markdown',
+        'سپس سرویس را Deploy مجدد کن و دوباره /admin را اجرا کن.'
     )
 
 
@@ -528,35 +527,11 @@ async def require_owner(request: web.Request):
 
 
 def validate_init_data(init_data: str):
-    if not init_data or len(init_data) > 8192:
-        return None
-    try:
-        parsed = parse_qsl(init_data, keep_blank_values=True, strict_parsing=True)
-        keys = [k for k, _ in parsed]
-        if len(keys) != len(set(keys)):
-            return None
-        pairs = dict(parsed)
-        received_hash = pairs.pop('hash', None)
-        # Telegram's HMAC validation excludes both hash and Ed25519 signature.
-        pairs.pop('signature', None)
-        if not received_hash:
-            return None
-        check = '\n'.join(f'{k}={v}' for k, v in sorted(pairs.items()))
-        secret = hmac.new(b'WebAppData', BOT_TOKEN.encode(), hashlib.sha256).digest()
-        calculated = hmac.new(secret, check.encode(), hashlib.sha256).hexdigest()
-        if not hmac.compare_digest(calculated, received_hash):
-            log.warning('Mini App authentication rejected: initData hash mismatch')
-            return None
-        auth_date = int(pairs.get('auth_date', '0'))
-        age = int(time.time()) - auth_date
-        if age < -60 or age > 86400:
-            log.warning('Mini App authentication rejected: auth_date outside allowed window')
-            return None
-        user = json.loads(pairs.get('user', '{}'))
-        return user if isinstance(user, dict) else None
-    except (ValueError, TypeError, json.JSONDecodeError):
-        log.warning('Mini App authentication rejected: malformed initData')
-        return None
+    user, error = validate_telegram_init_data(init_data, BOT_TOKEN)
+    if error:
+        # Never log the raw initData, user payload, or bot token.
+        log.warning('Mini App initData validation failed: %s', error)
+    return user
 
 
 async def require_admin(request: web.Request):
@@ -573,7 +548,10 @@ async def require_admin(request: web.Request):
 
 
 async def admin_page(request: web.Request):
-    return web.FileResponse(os.path.join(os.path.dirname(__file__), 'admin.html'))
+    return web.FileResponse(
+        os.path.join(os.path.dirname(__file__), 'admin.html'),
+        headers={'Cache-Control': 'no-store, no-cache, must-revalidate, max-age=0', 'Pragma': 'no-cache'},
+    )
 
 
 async def api_admins(request: web.Request):
@@ -785,13 +763,27 @@ async def main():
             CONFIRM: [CallbackQueryHandler(confirm_appointment, pattern=r'^booking_(yes|no)$')],
         },
         fallbacks=[CommandHandler('cancel', cancel)], allow_reentry=True, per_chat=True, per_user=True)
-    application.add_handler(conversation)
-    application.add_handler(CommandHandler('myid', myid))
-    application.add_handler(CommandHandler('admin', admin))
-    application.add_handler(CommandHandler('requests', requests_cmd))
-    application.add_handler(CommandHandler('stats', stats_cmd))
+    # Register utility/admin commands in a higher-priority group so they remain
+    # available even while the user is part-way through the booking conversation.
+    application.add_handler(CommandHandler(['myid', 'id'], myid), group=-1)
+    application.add_handler(CommandHandler('admin', admin), group=-1)
+    application.add_handler(CommandHandler('requests', requests_cmd), group=-1)
+    application.add_handler(CommandHandler('stats', stats_cmd), group=-1)
+    application.add_handler(conversation, group=0)
 
     await application.initialize()
+    try:
+        await application.bot.set_my_commands([
+            BotCommand('start', 'شروع ثبت درخواست و نوبت'),
+            BotCommand('myid', 'نمایش شناسه عددی تلگرام'),
+            BotCommand('admin', 'باز کردن پنل مدیریت'),
+            BotCommand('requests', 'نمایش درخواست‌های اخیر'),
+            BotCommand('stats', 'نمایش آمار'),
+            BotCommand('cancel', 'لغو فرایند جاری'),
+        ])
+    except Exception:
+        # Command menu registration is helpful but must not prevent bot startup.
+        log.exception('Could not register Telegram command menu; handlers remain active')
     await application.start()
     # Do not drop pending updates on each restart; this can silently discard user messages.
     await application.bot.set_webhook(url=f'{BASE_URL}/{WEBHOOK_PATH}', secret_token=WEBHOOK_SECRET,

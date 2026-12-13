@@ -16,3 +16,13 @@ V5.1 — Fix Mini App admin authentication
 - Re-imports ADMIN_IDS on startup so late environment changes take effect.
 - Adds safe server-side auth failure diagnostics without logging initData or tokens.
 - Improves Mini App guidance when opened outside Telegram or with invalid auth.
+
+V5.2 — Root-cause fix for Mini App authentication and bot commands
+- Fixed Telegram initData HMAC validation: exclude only `hash`; retain `signature`
+  in the bot-token HMAC data-check-string when Telegram supplies it.
+- Moved /myid, /admin, /requests and /stats to a higher-priority handler group so
+  they remain reachable during an active booking conversation.
+- Added /id as an alias for /myid and registered the bot command menu at startup.
+- Added standard-library unit tests for signed initData with/without `signature`,
+  tampering, duplicate keys and expired authentication data.
+- Disabled caching for the Mini App HTML response to reduce stale WebView content.
