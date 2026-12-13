@@ -583,9 +583,9 @@ async def api_public_slots(request: web.Request):
     except ValueError:
         raise web.HTTPBadRequest(text='تاریخ معتبر نیست.')
     normalized_date = f'{jd.year:04d}/{jd.month:02d}/{jd.day:02d}'
-    issue = validate_business_hours(normalized_date, time_to_minute(WORK_START), int(service['duration_min']))
-    if issue and ('تعطیل' in issue or 'گذشته' in issue):
-        return web.json_response({'items': [], 'message': issue})
+    if jd < jalali_today() or jd.weekday() not in WORK_DAYS:
+        issue = validate_business_hours(normalized_date, time_to_minute(WORK_START), int(service['duration_min']))
+        return web.json_response({'items': [], 'message': issue or 'در این تاریخ نوبتی ارائه نمی‌شود.'})
     slots = []
     for start in range(time_to_minute(WORK_START), time_to_minute(WORK_END) - int(service['duration_min']) + 1, 15):
         if not validate_business_hours(normalized_date, start, int(service['duration_min'])) and is_slot_free(normalized_date, start, int(service['duration_min'])):
