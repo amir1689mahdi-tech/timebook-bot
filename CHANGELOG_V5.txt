@@ -1,28 +1,31 @@
 V5 changes
 ==========
+
 - Retained V4 booking, Jalali date, admin Mini App, admin roles, Telegram webhook security,
   duplicate update protection, appointment overlap triggers, and service-duration settings.
 - Added /readyz alongside /healthz.
-- Health endpoints now test database connectivity and return HTTP 503 when it fails.
+- Health endpoints test database connectivity and return HTTP 503 when it fails.
 - Added PUBLIC_BASE_URL fallback for non-Render deployments.
-- Removed the hard-coded owner Telegram ID; OWNER_ID is now required from environment.
-- Added Render Blueprint, environment template, and external uptime-monitor setup notes.
-- Documented Render Free idle behavior, monthly instance-hour limits, and ephemeral SQLite storage.
-
+- OWNER_ID is required from the hosting environment.
+- Added Render Blueprint and environment template.
 
 V5.1 — Fix Mini App admin authentication
 - Added /myid to reveal the caller's Telegram numeric ID.
 - Reconciles OWNER_ID with the admins table at every startup.
-- Re-imports ADMIN_IDS on startup so late environment changes take effect.
+- Re-imports ADMIN_IDS on startup.
 - Adds safe server-side auth failure diagnostics without logging initData or tokens.
-- Improves Mini App guidance when opened outside Telegram or with invalid auth.
 
-V5.2 — Root-cause fix for Mini App authentication and bot commands
-- Fixed Telegram initData HMAC validation: exclude only `hash`; retain `signature`
-  in the bot-token HMAC data-check-string when Telegram supplies it.
-- Moved /myid, /admin, /requests and /stats to a higher-priority handler group so
-  they remain reachable during an active booking conversation.
-- Added /id as an alias for /myid and registered the bot command menu at startup.
-- Added standard-library unit tests for signed initData with/without `signature`,
-  tampering, duplicate keys and expired authentication data.
-- Disabled caching for the Mini App HTML response to reduce stale WebView content.
+V5.2 — Fix Telegram initData validation and bot commands
+- Excludes only hash from the bot-token HMAC data-check-string; retains signature when present.
+- Moves /myid, /admin, /requests and /stats to a higher-priority handler group.
+- Adds /id as an alias for /myid and registers the bot command menu.
+- Adds tests for signed initData, tampering, duplicate keys and expired authentication data.
+- Disables caching for the Mini App HTML response.
+
+V5.3 — Storage and deployment safety documentation
+- Corrects Render Free guidance: periodic synthetic requests do not provide reliable uptime.
+- Documents that SQLite on a Free web service can be lost on spin-down, restart or deploy.
+- Documents that the Windows V5.4 backup agent and server backup API are not present in this repository.
+- Adds .env.example and .gitignore.
+- Removes a tracked Python bytecode file from the repository.
+- No production database migration or live Render deployment is included in this documentation-focused update.
