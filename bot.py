@@ -422,7 +422,9 @@ def find_appointment_conflict(jdate: str, start: int, end: int, c: sqlite3.Conne
     own = c is None
     conn = c or db()
     try:
-        if DATABASE_URL and c is not None:\n            c.execute('SELECT pg_advisory_xact_lock(hashtext(?))', (jdate,))\n        return conn.execute('''SELECT id FROM appointments WHERE jalali_date=? AND status='confirmed'
+        if DATABASE_URL and c is not None:
+            c.execute('SELECT pg_advisory_xact_lock(hashtext(?))', (jdate,))
+        return conn.execute('''SELECT id FROM appointments WHERE jalali_date=? AND status='confirmed'
             AND NOT(end_minute<=? OR start_minute>=?) LIMIT 1''', (jdate, start, end)).fetchone()
     finally:
         if own:
