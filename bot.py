@@ -832,13 +832,15 @@ async def home_page(request: web.Request):
 
 
 async def robots_page(request: web.Request):
-    return web.FileResponse(os.path.join(os.path.dirname(__file__), 'robots.txt'),
-                            content_type='text/plain')
+    path = os.path.join(os.path.dirname(__file__), 'robots.txt')
+    with open(path, 'r', encoding='utf-8') as file:
+        return web.Response(text=file.read(), content_type='text/plain')
 
 
 async def sitemap_page(request: web.Request):
-    return web.FileResponse(os.path.join(os.path.dirname(__file__), 'sitemap.xml'),
-                            content_type='application/xml')
+    path = os.path.join(os.path.dirname(__file__), 'sitemap.xml')
+    with open(path, 'r', encoding='utf-8') as file:
+        return web.Response(text=file.read(), content_type='application/xml')
 
 
 async def booking_page(request: web.Request):
