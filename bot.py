@@ -9,6 +9,7 @@ import logging
 import os
 import re
 import sqlite3
+import psycopg
 import time
 from contextlib import contextmanager
 from datetime import datetime, timedelta
@@ -33,6 +34,7 @@ BOT_TOKEN = os.getenv('BOT_TOKEN', '').strip()
 WEBHOOK_SECRET = os.getenv('WEBHOOK_SECRET', '').strip()
 WEBHOOK_PATH = os.getenv('WEBHOOK_PATH', 'timebook-webhook').strip().strip('/')
 DATABASE_PATH = os.getenv('DB_PATH', 'timebook.db')
+DATABASE_URL = os.getenv('DATABASE_URL', '').strip()
 OWNER_ID_RAW = os.getenv('OWNER_ID', '').strip()
 OWNER_ID = int(OWNER_ID_RAW) if OWNER_ID_RAW.isdigit() else 0
 LEGACY_ADMIN_IDS = {int(x.strip()) for x in os.getenv('ADMIN_IDS', '').split(',') if x.strip().isdigit()}
@@ -77,7 +79,66 @@ class ClosingConnection(sqlite3.Connection):
         return result
 
 
-def db() -> sqlite3.Connection:
+class HybridRow(dict):
+    """Dictionary row that also supports SQLite-style integer indexes."""
+    def __getitem__(self, key):
+        if isinstance(key, int):
+            return list(self.values())[key]
+        return super().__getitem__(key)
+
+
+def _hybrid_row_factory(cursor):
+    names = [column.name for column in cursor.description]
+    return lambda values: HybridRow(zip(names, values))
+
+
+class PostgresConnection:
+    """Small compatibility layer for the existing qmark-based SQL code."""
+    def __init__(self, raw):
+        self.raw = raw
+
+    def execute(self, sql, params=()):
+        statement = sql.strip()
+        if statement.upper().startswith('PRAGMA '):
+            return self.raw.execute('SELECT 1')
+        statement = statement.replace('BEGIN IMMEDIATE', 'BEGIN')
+        ignore_insert = statement.upper().startswith('INSERT OR IGNORE INTO')
+        if ignore_insert:
+            statement = re.sub(r'^INSERT OR IGNORE INTO', 'INSERT INTO', statement, flags=re.I)
+            statement = statement.rstrip().rstrip(';') + ' ON CONFLICT DO NOTHING'
+        statement = statement.replace('?', '%s')
+        try:
+            return self.raw.execute(statement, params)
+        except psycopg.IntegrityError as exc:
+            raise sqlite3.IntegrityError(str(exc)) from exc
+
+    def commit(self):
+        self.raw.commit()
+
+    def rollback(self):
+        self.raw.rollback()
+
+    def close(self):
+        self.raw.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        try:
+            if exc_type is None:
+                self.raw.commit()
+            else:
+                self.raw.rollback()
+        finally:
+            self.raw.close()
+
+
+def db():
+    if DATABASE_URL:
+        return PostgresConnection(psycopg.connect(
+            DATABASE_URL, connect_timeout=10, row_factory=_hybrid_row_factory
+        ))
     conn = sqlite3.connect(DATABASE_PATH, timeout=20, factory=ClosingConnection)
     conn.row_factory = sqlite3.Row
     conn.execute('PRAGMA foreign_keys=ON')
@@ -99,7 +160,65 @@ def transaction(immediate: bool = False):
         conn.close()
 
 
+def init_postgres_db() -> None:
+    with db() as c:
+        c.execute("""CREATE TABLE IF NOT EXISTS requests (
+            id BIGSERIAL PRIMARY KEY,
+            telegram_user_id BIGINT NOT NULL,
+            username TEXT,
+            full_name TEXT NOT NULL,
+            phone TEXT NOT NULL,
+            description TEXT NOT NULL,
+            category TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'new'
+        )""")
+        c.execute("""CREATE TABLE IF NOT EXISTS admins (
+            user_id BIGINT PRIMARY KEY,
+            role TEXT NOT NULL CHECK(role IN ('owner','admin')),
+            added_at TEXT NOT NULL,
+            added_by BIGINT
+        )""")
+        c.execute("""CREATE TABLE IF NOT EXISTS admin_audit (
+            id BIGSERIAL PRIMARY KEY, actor_id BIGINT NOT NULL,
+            target_id BIGINT NOT NULL, action TEXT NOT NULL, created_at TEXT NOT NULL
+        )""")
+        c.execute("CREATE TABLE IF NOT EXISTS app_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        c.execute("""CREATE TABLE IF NOT EXISTS services (
+            service_key TEXT PRIMARY KEY, title TEXT NOT NULL,
+            duration_min INTEGER NOT NULL CHECK(duration_min BETWEEN 5 AND 240),
+            enabled INTEGER NOT NULL DEFAULT 1
+        )""")
+        c.execute("""CREATE TABLE IF NOT EXISTS appointments (
+            id BIGSERIAL PRIMARY KEY,
+            request_id BIGINT NOT NULL REFERENCES requests(id) ON DELETE RESTRICT,
+            jalali_date TEXT NOT NULL,
+            start_minute INTEGER NOT NULL,
+            end_minute INTEGER NOT NULL,
+            service_key TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'confirmed' CHECK(status IN ('confirmed','cancelled')),
+            created_at TEXT NOT NULL,
+            CHECK(end_minute > start_minute)
+        )""")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_appointments_date_status ON appointments(jalali_date, status, start_minute, end_minute)")
+        c.execute("""CREATE TABLE IF NOT EXISTS telegram_updates (
+            update_id BIGINT PRIMARY KEY, received_at TEXT NOT NULL
+        )""")
+        now = datetime.now(TZ).isoformat(timespec='seconds')
+        c.execute("UPDATE admins SET role='admin' WHERE role='owner' AND user_id<>?", (OWNER_ID,))
+        c.execute("""INSERT INTO admins(user_id, role, added_at, added_by) VALUES(?, 'owner', ?, ?)
+                     ON CONFLICT(user_id) DO UPDATE SET role='owner'""", (OWNER_ID, now, OWNER_ID))
+        for legacy_id in LEGACY_ADMIN_IDS:
+            if legacy_id != OWNER_ID:
+                c.execute("INSERT OR IGNORE INTO admins(user_id, role, added_at, added_by) VALUES(?, 'admin', ?, ?)", (legacy_id, now, OWNER_ID))
+        for key, (title, duration) in SERVICES.items():
+            c.execute('INSERT OR IGNORE INTO services(service_key,title,duration_min,enabled) VALUES(?,?,?,1)', (key, title, duration))
+
+
 def init_db() -> None:
+    if DATABASE_URL:
+        init_postgres_db()
+        return
     with db() as c:
         c.execute('PRAGMA journal_mode=WAL')
         c.execute('''CREATE TABLE IF NOT EXISTS requests (
@@ -303,7 +422,7 @@ def find_appointment_conflict(jdate: str, start: int, end: int, c: sqlite3.Conne
     own = c is None
     conn = c or db()
     try:
-        return conn.execute('''SELECT id FROM appointments WHERE jalali_date=? AND status='confirmed'
+        if DATABASE_URL and c is not None:\n            c.execute('SELECT pg_advisory_xact_lock(hashtext(?))', (jdate,))\n        return conn.execute('''SELECT id FROM appointments WHERE jalali_date=? AND status='confirmed'
             AND NOT(end_minute<=? OR start_minute>=?) LIMIT 1''', (jdate, start, end)).fetchone()
     finally:
         if own:
@@ -449,7 +568,8 @@ async def confirm_appointment(update: Update, context: ContextTypes.DEFAULT_TYPE
                 (telegram_user_id, username, full_name, phone, description, category, created_at, status)
                 VALUES (?, ?, ?, ?, ?, ?, ?, 'new')''',
                 (user.id, user.username, data['full_name'], data['phone'], data['description'], data['service_title'], now))
-            request_id = cur.lastrowid
+            cur = c.execute('SELECT currval(pg_get_serial_sequence(\'requests\', \'id\')) AS id') if DATABASE_URL else cur
+            request_id = cur.fetchone()['id'] if DATABASE_URL else cur.lastrowid
             c.execute('''INSERT INTO appointments(request_id,jalali_date,start_minute,end_minute,service_key,status,created_at)
                 VALUES(?,?,?,?,?,'confirmed',?)''',
                 (request_id, jdate, start, end, data['service_key'], now))
@@ -658,7 +778,8 @@ async def api_public_booking(request: web.Request):
                 VALUES (0, NULL, ?, ?, ?, ?, ?, 'new')''',
                 (full_name, phone, note, service['title'], now),
             )
-            request_id = cur.lastrowid
+            cur = c.execute('SELECT currval(pg_get_serial_sequence(\'requests\', \'id\')) AS id') if DATABASE_URL else cur
+            request_id = cur.fetchone()['id'] if DATABASE_URL else cur.lastrowid
             c.execute(
                 '''INSERT INTO appointments
                 (request_id,jalali_date,start_minute,end_minute,service_key,status,created_at)
@@ -906,13 +1027,9 @@ async def main():
 
     await application.initialize()
     try:
+        # Keep every handler active, but show only /start in Telegram's command menu.
         await application.bot.set_my_commands([
             BotCommand('start', 'شروع ثبت درخواست و نوبت'),
-            BotCommand('myid', 'نمایش شناسه عددی تلگرام'),
-            BotCommand('admin', 'باز کردن پنل مدیریت'),
-            BotCommand('requests', 'نمایش درخواست‌های اخیر'),
-            BotCommand('stats', 'نمایش آمار'),
-            BotCommand('cancel', 'لغو فرایند جاری'),
         ])
     except Exception:
         # Command menu registration is helpful but must not prevent bot startup.
