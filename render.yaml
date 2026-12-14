@@ -1,6 +1,6 @@
 services:
   - type: web
-    name: timebook-dental-l9aq
+    name: timebook-dental
     runtime: python
     plan: free
     buildCommand: pip install -r requirements.txt
@@ -16,9 +16,7 @@ services:
       - key: DB_PATH
         value: timebook.db
       - key: DATABASE_URL
-        fromDatabase:
-          name: timebook-central-db
-          property: connectionString
+        sync: false
       - key: SYNC_API_TOKEN
         sync: false
       - key: WORK_START
@@ -27,10 +25,3 @@ services:
         value: 17:00
       - key: WORK_DAYS
         value: 5,6,0,1,2,3
-
-databases:
-  - name: timebook-central-db
-    databaseName: timebook_central_db
-    user: timebook_central_db_user
-    plan: free
-    region: oregon
