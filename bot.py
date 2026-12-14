@@ -377,9 +377,10 @@ def jalali_today() -> jdatetime.date:
 
 
 def time_to_minute(value: str) -> int:
-    h, m = map(int, value.split(':'))
-    if h > 23 or m > 59:
+    value = normalize_digits(str(value)).strip()
+    if not re.fullmatch(r'(?:[01]\\d|2[0-3]):[0-5]\\d', value):
         raise ValueError('invalid time')
+    h, m = map(int, value.split(':'))
     return h * 60 + m
 
 
@@ -911,10 +912,7 @@ async def api_public_services(request: web.Request):
 async def api_public_slots(request: web.Request):
     service_key = request.query.get('service', '').strip()
     raw_date = normalize_digits(request.query.get('date', '').strip())
-    service = get_service(service_key)
-    if not service:
-        raise web.HTTPBadRequest(text='خدمت انتخاب‌شده معتبر نیست.')
-    if not re.fullmatch(r'14\d{2}/\d{2}/\d{2}', raw_date):
+    if not re.fullmatch(r'14\\d{2}/\\d{2}/\\d{2}', raw_date):
         raise web.HTTPBadRequest(text='تاریخ را به شکل ۱۴۰۵/۰۹/۲۲ وارد کن.')
     try:
         jd = jdatetime.date(*map(int, raw_date.split('/')))
@@ -923,23 +921,55 @@ async def api_public_slots(request: web.Request):
     normalized_date = f'{jd.year:04d}/{jd.month:02d}/{jd.day:02d}'
     if jd < jalali_today():
         return web.json_response({'items': [], 'message': 'تاریخ انتخابی گذشته است.'})
-    opened, start_time, end_time = hours_for_date(normalized_date)
+
+    # One database connection for service, calendar and bookings.
+    with db() as c:
+        service = c.execute(
+            'SELECT duration_min FROM services WHERE service_key=? AND enabled=1',
+            (service_key,),
+        ).fetchone()
+        if not service:
+            raise web.HTTPBadRequest(text='خدمت انتخاب‌شده معتبر نیست.')
+        exception = c.execute(
+            'SELECT is_open,start_time,end_time FROM hour_exceptions WHERE jalali_date=?',
+            (normalized_date,),
+        ).fetchone()
+        if exception:
+            opened = bool(exception['is_open'])
+            start_time = exception['start_time'] or ''
+            end_time = exception['end_time'] or ''
+        else:
+            weekly = c.execute(
+                'SELECT is_open,start_time,end_time FROM weekly_hours WHERE weekday=?',
+                (jd.weekday(),),
+            ).fetchone()
+            opened = bool(weekly and weekly['is_open'])
+            start_time = weekly['start_time'] if weekly else ''
+            end_time = weekly['end_time'] if weekly else ''
+        booked = c.execute(
+            "SELECT start_minute,end_minute FROM appointments WHERE jalali_date=? AND status='confirmed'",
+            (normalized_date,),
+        ).fetchall()
+
     if not opened:
         return web.json_response({'items': [], 'message': 'مطب در این روز تعطیل است.'})
     duration = int(service['duration_min'])
-    open_min, close_min = time_to_minute(start_time), time_to_minute(end_time)
-    with db() as c:
-        booked = c.execute("SELECT start_minute,end_minute FROM appointments WHERE jalali_date=? AND status='confirmed'", (normalized_date,)).fetchall()
+    try:
+        open_min, close_min = time_to_minute(start_time), time_to_minute(end_time)
+    except ValueError:
+        log.error('Invalid opening hours for Jalali date %s', normalized_date)
+        return web.json_response({'items': [], 'message': 'ساعات کاری این روز معتبر نیست.'}, status=503)
     busy = [(int(x['start_minute']), int(x['end_minute'])) for x in booked]
-    now_min = datetime.now(TZ).hour * 60 + datetime.now(TZ).minute if jd == jalali_today() else -1
+    now = datetime.now(TZ)
+    now_min = now.hour * 60 + now.minute if jd == jalali_today() else -1
     slots = []
-    for start in range(open_min, close_min - duration + 1, 15):
-        end = start + duration
-        if jd == jalali_today() and start <= now_min:
+    for slot_start in range(open_min, close_min - duration + 1, 15):
+        slot_end = slot_start + duration
+        if jd == jalali_today() and slot_start <= now_min:
             continue
-        if any(not (busy_end <= start or busy_start >= end) for busy_start, busy_end in busy):
+        if any(not (busy_end <= slot_start or busy_start >= slot_end) for busy_start, busy_end in busy):
             continue
-        slots.append(minute_to_time(start))
+        slots.append(minute_to_time(slot_start))
     return web.json_response({'items': slots}, headers={'Cache-Control': 'no-store'})
 
 
