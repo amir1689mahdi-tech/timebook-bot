@@ -54,6 +54,9 @@ if not re.fullmatch(r'[A-Za-z0-9_-]{1,256}', WEBHOOK_SECRET):
     raise RuntimeError('WEBHOOK_SECRET must contain only letters, numbers, _ or -.')
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s | %(levelname)s | %(name)s | %(message)s')
+# HTTP client INFO logs include full Telegram API URLs, which contain the bot token.
+logging.getLogger('httpx').setLevel(logging.WARNING)
+logging.getLogger('httpcore').setLevel(logging.WARNING)
 log = logging.getLogger('timebook')
 CONSENT, NAME, PHONE, DESCRIPTION, APPOINTMENT_DATETIME, CONFIRM = range(6)
 VALID_STATUSES = {'new', 'reviewing', 'done', 'cancelled'}
