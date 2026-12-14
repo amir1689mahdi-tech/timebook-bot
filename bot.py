@@ -747,6 +747,8 @@ async def api_web_login(request: web.Request):
         password = str(body.get('password', ''))
     except Exception:
         raise web.HTTPBadRequest(text='اطلاعات ورود معتبر نیست.')
+    if len(email) > 254 or len(password) > 1024:
+        raise web.HTTPBadRequest(text='اطلاعات ورود معتبر نیست.')
     valid_email = hmac.compare_digest(email.casefold(), WEB_ADMIN_EMAIL.casefold())
     valid_password = hmac.compare_digest(password, WEB_ADMIN_PASSWORD)
     if not (valid_email and valid_password):
