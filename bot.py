@@ -378,7 +378,7 @@ def jalali_today() -> jdatetime.date:
 
 def time_to_minute(value: str) -> int:
     value = normalize_digits(str(value)).strip()
-    if not re.fullmatch(r'(?:[01]\\d|2[0-3]):[0-5]\\d', value):
+    if not re.fullmatch(r'(?:[01]\d|2[0-3]):[0-5]\d', value):
         raise ValueError('invalid time')
     h, m = map(int, value.split(':'))
     return h * 60 + m
@@ -912,7 +912,7 @@ async def api_public_services(request: web.Request):
 async def api_public_slots(request: web.Request):
     service_key = request.query.get('service', '').strip()
     raw_date = normalize_digits(request.query.get('date', '').strip())
-    if not re.fullmatch(r'14\\d{2}/\\d{2}/\\d{2}', raw_date):
+    if not re.fullmatch(r'14\d{2}/\d{2}/\d{2}', raw_date):
         raise web.HTTPBadRequest(text='تاریخ را به شکل ۱۴۰۵/۰۹/۲۲ وارد کن.')
     try:
         jd = jdatetime.date(*map(int, raw_date.split('/')))
