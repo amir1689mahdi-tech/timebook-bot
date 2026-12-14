@@ -247,6 +247,11 @@ def init_postgres_db() -> None:
         clinic_seed = {'clinic_name': CLINIC_NAME, 'doctor': CLINIC_DOCTOR, 'specialty': CLINIC_SPECIALTY, 'address': CLINIC_ADDRESS, 'phone': CLINIC_PHONE, 'description': CLINIC_DESCRIPTION}
         for key, value in clinic_seed.items():
             c.execute('INSERT INTO clinic_settings(key,value) VALUES(?,?) ON CONFLICT(key) DO NOTHING', (key, value))
+        # Remove legacy placeholder text so optional clinic fields stay genuinely optional.
+        c.execute("UPDATE clinic_settings SET value='' WHERE key='doctor' AND value='اطلاعات پزشک توسط مطب تکمیل می‌شود'")
+        c.execute("UPDATE clinic_settings SET value='' WHERE key='specialty' AND value='دندان‌پزشکی'")
+        c.execute("UPDATE clinic_settings SET value='' WHERE key='address' AND value='نشانی مطب هنوز ثبت نشده است'")
+        c.execute("UPDATE clinic_settings SET value='' WHERE key='phone' AND value='شماره تماس مطب هنوز ثبت نشده است'")
         for weekday in range(7):
             is_open = 1 if weekday in WORK_DAYS else 0
             c.execute('INSERT INTO weekly_hours(weekday,is_open,start_time,end_time) VALUES(?,?,?,?) ON CONFLICT(weekday) DO NOTHING', (weekday, is_open, WORK_START, WORK_END))
