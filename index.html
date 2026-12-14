@@ -37,8 +37,8 @@ footer{border-top:1px solid var(--line);padding:25px 0 34px;margin-top:54px;disp
 </div>
 <aside class="doctor-card">
 <div class="portrait">✚</div>
-<h2>{{CLINIC_DOCTOR}}</h2>
-<p>{{CLINIC_SPECIALTY}}</p>
+<h2 id="clinicDoctor">{{CLINIC_DOCTOR}}</h2>
+<p id="clinicSpecialty">{{CLINIC_SPECIALTY}}</p>
 <div class="doctor-note">برای مشاهده خدمات و انتخاب زمان مراجعه، از بخش رزرو نوبت استفاده کنید.</div>
 </aside>
 </section>
@@ -49,16 +49,16 @@ footer{border-top:1px solid var(--line);padding:25px 0 34px;margin-top:54px;disp
 <section class="section wrap" id="contact">
 <div class="section-head"><h2>اطلاعات مراجعه</h2><p>پیش از مراجعه، اطلاعات تماس و نشانی مطب را بررسی کنید.</p></div>
 <div class="info-grid">
-<div class="info"><b>نشانی مطب</b><span>{{CLINIC_ADDRESS}}</span></div>
-<div class="info"><b>شماره تماس</b><span>{{CLINIC_PHONE}}</span></div>
-<div class="info"><b>ساعات پذیرش</b><span>{{CLINIC_HOURS}}</span></div>
+<div class="info" id="addressCard"><b>نشانی مطب</b><span id="clinicAddress">{{CLINIC_ADDRESS}}</span></div>
+<div class="info" id="phoneCard"><b>شماره تماس</b><span id="clinicPhone">{{CLINIC_PHONE}}</span></div>
+<div class="info" id="hoursCard"><b>ساعات پذیرش</b><span id="clinicHours">{{CLINIC_HOURS}}</span></div>
 </div>
 </section>
 <section class="section wrap"><div class="book-strip"><div><h2>برای انتخاب زمان مراجعه آماده‌اید؟</h2><p>خدمت موردنظر و یکی از زمان‌های آزاد را انتخاب کنید.</p></div><a class="btn" href="/booking">ثبت نوبت</a></div></section>
 </main>
 <footer class="wrap"><span>© {{YEAR}} {{CLINIC_NAME}}</span><span><a href="/booking">رزرو نوبت</a> · <a href="/admin">ورود مدیران</a></span></footer>
 <script>
-(async()=>{const box=document.getElementById('serviceList');try{const r=await fetch('/api/public/services');if(!r.ok)throw new Error();const d=await r.json();if(!d.items.length){box.innerHTML='<article class="service"><div class="symbol">＋</div><h3>خدمات مطب</h3><p>برای دریافت اطلاعات خدمات با مطب تماس بگیرید.</p></article>';return;}box.innerHTML=d.items.map((s,i)=>'<article class="service"><div class="symbol">'+['✚','◷','＋'][i%3]+'</div><h3>'+String(s.title).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))+'</h3><p>مدت تقریبی نوبت: '+Number(s.duration_min)+' دقیقه</p></article>').join('');}catch{box.innerHTML='<article class="service"><div class="symbol">＋</div><h3>خدمات مطب</h3><p>فهرست خدمات در دسترس نیست.</p></article>';}})();
+(async()=>{const box=document.getElementById('serviceList');try{const clinic=await fetch('/api/public/clinic').then(r=>r.json());const s=clinic.settings||{};const put=(id,key)=>{const el=document.getElementById(id);if(el)el.textContent=s[key]||'';};put('clinicDoctor','doctor');put('clinicSpecialty','specialty');put('clinicAddress','address');put('clinicPhone','phone');if(!s.doctor&&!s.specialty)document.querySelector('.doctor-card').hidden=true;if(!s.address)document.getElementById('addressCard').hidden=true;if(!s.phone)document.getElementById('phoneCard').hidden=true;const days=['دوشنبه','سه‌شنبه','چهارشنبه','پنجشنبه','جمعه','شنبه','یکشنبه'];const hours=(clinic.weekly_hours||[]).map(x=>days[x.weekday]+': '+(x.is_open?x.start_time+' تا '+x.end_time:'تعطیل')).join('، ');document.getElementById('clinicHours').textContent=hours;if(!hours)document.getElementById('hoursCard').hidden=true;}catch{}try{const r=await fetch('/api/public/services');if(!r.ok)throw new Error();const d=await r.json();if(!d.items.length){box.innerHTML='<article class="service"><div class="symbol">＋</div><h3>خدمات مطب</h3><p>برای دریافت اطلاعات خدمات با مطب تماس بگیرید.</p></article>';return;}box.innerHTML=d.items.map((s,i)=>'<article class="service"><div class="symbol">'+['✚','◷','＋'][i%3]+'</div><h3>'+String(s.title).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))+'</h3><p>مدت تقریبی نوبت: '+Number(s.duration_min)+' دقیقه</p></article>').join('');}catch{box.innerHTML='<article class="service"><div class="symbol">＋</div><h3>خدمات مطب</h3><p>فهرست خدمات در دسترس نیست.</p></article>';}})();
 </script>
 </body>
 </html>
