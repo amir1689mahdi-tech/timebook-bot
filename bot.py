@@ -698,6 +698,23 @@ async def admin_page(request: web.Request):
 
 
 
+async def home_page(request: web.Request):
+    return web.FileResponse(
+        os.path.join(os.path.dirname(__file__), 'index.html'),
+        headers={'Cache-Control': 'no-cache'},
+    )
+
+
+async def robots_page(request: web.Request):
+    return web.FileResponse(os.path.join(os.path.dirname(__file__), 'robots.txt'),
+                            content_type='text/plain')
+
+
+async def sitemap_page(request: web.Request):
+    return web.FileResponse(os.path.join(os.path.dirname(__file__), 'sitemap.xml'),
+                            content_type='application/xml')
+
+
 async def booking_page(request: web.Request):
     return web.FileResponse(
         os.path.join(os.path.dirname(__file__), 'booking.html'),
@@ -1147,6 +1164,9 @@ async def main():
 
     app = web.Application(client_max_size=45 * 1024 * 1024)
     app['telegram'] = application
+    app.router.add_get('/', home_page)
+    app.router.add_get('/robots.txt', robots_page)
+    app.router.add_get('/sitemap.xml', sitemap_page)
     app.router.add_get('/healthz', health)
     app.router.add_get('/readyz', health)
     app.router.add_post(f'/{WEBHOOK_PATH}', telegram_webhook)
