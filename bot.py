@@ -60,7 +60,7 @@ WORK_END = os.getenv('WORK_END', '17:00')
 # Python weekday: Monday=0 ... Sunday=6. Iran work week: Saturday through Thursday.
 WORK_DAYS = {int(x) for x in os.getenv('WORK_DAYS', '5,6,0,1,2,3').split(',') if x.strip().isdigit()}
 
-BOT_ENABLED = bool(BOT_TOKEN)
+BOT_ENABLED = bool(BOT_TOKEN) and os.getenv('ENABLE_TELEGRAM_BOT', 'true').strip().lower() in {'1', 'true', 'yes', 'on'}
 if BOT_ENABLED and (not WEBHOOK_SECRET or not BASE_URL or OWNER_ID <= 0):
     raise RuntimeError('When Telegram is enabled, WEBHOOK_SECRET, OWNER_ID and a public base URL are required.')
 if BOT_ENABLED and not re.fullmatch(r'[A-Za-z0-9_-]{1,256}', WEBHOOK_SECRET):
@@ -685,7 +685,7 @@ async def require_owner(request: web.Request):
 
 
 def validate_init_data(init_data: str):
-    if not BOT_TOKEN:
+    if not BOT_ENABLED:
         return None
     user, error = validate_telegram_init_data(init_data, BOT_TOKEN)
     if error:
@@ -1256,7 +1256,7 @@ async def telegram_webhook(request: web.Request):
 async def main():
     init_db()
     application = None
-    if BOT_TOKEN:
+    if BOT_ENABLED:
         application = Application.builder().token(BOT_TOKEN).concurrent_updates(False).build()
         conversation = ConversationHandler(
             entry_points=[CommandHandler('start', start)],
