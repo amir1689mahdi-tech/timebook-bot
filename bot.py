@@ -1260,6 +1260,7 @@ async def api_appointments(request: web.Request):
         else:
             rows = c.execute('''SELECT a.*, r.full_name, r.phone, r.description, r.id AS request_code, s.title AS service_title
                 FROM appointments a JOIN requests r ON r.id=a.request_id
+                LEFT JOIN services s ON s.service_key=a.service_key
                 WHERE a.status='confirmed' ORDER BY a.jalali_date, a.start_minute LIMIT 200''').fetchall()
     items = []
     for row in rows:
