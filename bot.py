@@ -108,7 +108,8 @@ class HybridRow(dict):
 
 
 def _hybrid_row_factory(cursor):
-    names = [column.name for column in cursor.description]
+    # DDL and other commands can have no result description in psycopg.
+    names = [column.name for column in cursor.description] if cursor.description else []
     return lambda values: HybridRow(zip(names, values))
 
 
@@ -205,6 +206,9 @@ def init_postgres_db() -> None:
             target_id BIGINT NOT NULL, action TEXT NOT NULL, created_at TEXT NOT NULL
         )""")
         c.execute("CREATE TABLE IF NOT EXISTS app_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        c.execute("CREATE TABLE IF NOT EXISTS clinic_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        c.execute("CREATE TABLE IF NOT EXISTS weekly_hours (weekday INTEGER PRIMARY KEY CHECK(weekday BETWEEN 0 AND 6), is_open INTEGER NOT NULL DEFAULT 0, start_time TEXT NOT NULL DEFAULT '09:00', end_time TEXT NOT NULL DEFAULT '17:00')")
+        c.execute("CREATE TABLE IF NOT EXISTS hour_exceptions (jalali_date TEXT PRIMARY KEY, is_open INTEGER NOT NULL, start_time TEXT, end_time TEXT, note TEXT NOT NULL DEFAULT '')")
         c.execute("""CREATE TABLE IF NOT EXISTS services (
             service_key TEXT PRIMARY KEY, title TEXT NOT NULL,
             duration_min INTEGER NOT NULL CHECK(duration_min BETWEEN 5 AND 240),
@@ -240,6 +244,12 @@ def init_postgres_db() -> None:
                 c.execute("INSERT OR IGNORE INTO admins(user_id, role, added_at, added_by) VALUES(?, 'admin', ?, ?)", (legacy_id, now, OWNER_ID))
         for key, (title, duration) in SERVICES.items():
             c.execute('INSERT OR IGNORE INTO services(service_key,title,duration_min,enabled) VALUES(?,?,?,1)', (key, title, duration))
+        clinic_seed = {'clinic_name': CLINIC_NAME, 'doctor': CLINIC_DOCTOR, 'specialty': CLINIC_SPECIALTY, 'address': CLINIC_ADDRESS, 'phone': CLINIC_PHONE, 'description': CLINIC_DESCRIPTION}
+        for key, value in clinic_seed.items():
+            c.execute('INSERT INTO clinic_settings(key,value) VALUES(?,?) ON CONFLICT(key) DO NOTHING', (key, value))
+        for weekday in range(7):
+            is_open = 1 if weekday in WORK_DAYS else 0
+            c.execute('INSERT INTO weekly_hours(weekday,is_open,start_time,end_time) VALUES(?,?,?,?) ON CONFLICT(weekday) DO NOTHING', (weekday, is_open, WORK_START, WORK_END))
 
 
 def init_db() -> None:
@@ -282,6 +292,9 @@ def init_db() -> None:
             target_id INTEGER NOT NULL, action TEXT NOT NULL, created_at TEXT NOT NULL
         )''')
         c.execute('CREATE TABLE IF NOT EXISTS app_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
+        c.execute('CREATE TABLE IF NOT EXISTS clinic_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
+        c.execute('CREATE TABLE IF NOT EXISTS weekly_hours (weekday INTEGER PRIMARY KEY CHECK(weekday BETWEEN 0 AND 6), is_open INTEGER NOT NULL DEFAULT 0, start_time TEXT NOT NULL DEFAULT \'09:00\', end_time TEXT NOT NULL DEFAULT \'17:00\')')
+        c.execute('CREATE TABLE IF NOT EXISTS hour_exceptions (jalali_date TEXT PRIMARY KEY, is_open INTEGER NOT NULL, start_time TEXT, end_time TEXT, note TEXT NOT NULL DEFAULT \'\')')
         c.execute('''CREATE TABLE IF NOT EXISTS services (
             service_key TEXT PRIMARY KEY, title TEXT NOT NULL,
             duration_min INTEGER NOT NULL CHECK(duration_min BETWEEN 5 AND 240),
@@ -326,6 +339,11 @@ def init_db() -> None:
                 c.execute("INSERT OR IGNORE INTO admins(user_id, role, added_at, added_by) VALUES(?, 'admin', ?, ?)", (legacy_id, now, OWNER_ID))
         for key, (title, duration) in SERVICES.items():
             c.execute('INSERT OR IGNORE INTO services(service_key,title,duration_min,enabled) VALUES(?,?,?,1)', (key, title, duration))
+        clinic_seed = {'clinic_name': CLINIC_NAME, 'doctor': CLINIC_DOCTOR, 'specialty': CLINIC_SPECIALTY, 'address': CLINIC_ADDRESS, 'phone': CLINIC_PHONE, 'description': CLINIC_DESCRIPTION}
+        for key, value in clinic_seed.items():
+            c.execute('INSERT OR IGNORE INTO clinic_settings(key,value) VALUES(?,?)', (key, value))
+        for weekday in range(7):
+            c.execute('INSERT OR IGNORE INTO weekly_hours(weekday,is_open,start_time,end_time) VALUES(?,?,?,?)', (weekday, 1 if weekday in WORK_DAYS else 0, WORK_START, WORK_END))
 
 
 def is_admin(user_id: int) -> bool:
@@ -423,11 +441,32 @@ def is_slot_free(jdate: str, start: int, duration: int) -> bool:
     return clash is None
 
 
+def clinic_settings_map() -> dict[str, str]:
+    with db() as c:
+        rows = c.execute('SELECT key,value FROM clinic_settings').fetchall()
+    return {r['key']: r['value'] for r in rows}
+
+
+def hours_for_date(jdate: str) -> tuple[bool, str, str]:
+    jd = jdatetime.date(*map(int, jdate.split('/')))
+    with db() as c:
+        exception = c.execute('SELECT is_open,start_time,end_time FROM hour_exceptions WHERE jalali_date=?', (jdate,)).fetchone()
+        if exception:
+            return bool(exception['is_open']), exception['start_time'] or '', exception['end_time'] or ''
+        row = c.execute('SELECT is_open,start_time,end_time FROM weekly_hours WHERE weekday=?', (jd.weekday(),)).fetchone()
+    if not row:
+        return False, '', ''
+    return bool(row['is_open']), row['start_time'], row['end_time']
+
+
 def available_slots(jdate: str, duration: int, limit: int = 6) -> list[int]:
-    start_open, end_open = time_to_minute(WORK_START), time_to_minute(WORK_END)
+    opened, start_time, end_time = hours_for_date(jdate)
+    if not opened:
+        return []
+    start_open, end_open = time_to_minute(start_time), time_to_minute(end_time)
     results = []
     for start in range(start_open, end_open - duration + 1, 15):
-        if is_slot_free(jdate, start, duration):
+        if not validate_business_hours(jdate, start, duration) and is_slot_free(jdate, start, duration):
             results.append(start)
             if len(results) >= limit:
                 break
@@ -441,11 +480,12 @@ def validate_business_hours(jdate: str, start: int, duration: int) -> str | None
         return 'تاریخ معتبر نیست.'
     if jd < jalali_today():
         return 'تاریخ انتخابی گذشته است.'
-    if jd.weekday() not in WORK_DAYS:
+    opened, start_time, end_time = hours_for_date(jdate)
+    if not opened:
         return 'مطب در این روز تعطیل است.'
     end = start + duration
-    if start < time_to_minute(WORK_START) or end > time_to_minute(WORK_END):
-        return f'ساعت کاری مطب {WORK_START} تا {WORK_END} است.'
+    if start < time_to_minute(start_time) or end > time_to_minute(end_time):
+        return f'ساعت کاری مطب {start_time} تا {end_time} است.'
     if jd == jalali_today():
         now = datetime.now(TZ)
         current = now.hour * 60 + now.minute
@@ -869,11 +909,13 @@ async def api_public_slots(request: web.Request):
     except ValueError:
         raise web.HTTPBadRequest(text='تاریخ معتبر نیست.')
     normalized_date = f'{jd.year:04d}/{jd.month:02d}/{jd.day:02d}'
-    if jd < jalali_today() or jd.weekday() not in WORK_DAYS:
-        issue = validate_business_hours(normalized_date, time_to_minute(WORK_START), int(service['duration_min']))
-        return web.json_response({'items': [], 'message': issue or 'در این تاریخ نوبتی ارائه نمی‌شود.'})
+    if jd < jalali_today():
+        return web.json_response({'items': [], 'message': 'تاریخ انتخابی گذشته است.'})
+    opened, start_time, end_time = hours_for_date(normalized_date)
+    if not opened:
+        return web.json_response({'items': [], 'message': 'مطب در این روز تعطیل است.'})
     slots = []
-    for start in range(time_to_minute(WORK_START), time_to_minute(WORK_END) - int(service['duration_min']) + 1, 15):
+    for start in range(time_to_minute(start_time), time_to_minute(end_time) - int(service['duration_min']) + 1, 15):
         if not validate_business_hours(normalized_date, start, int(service['duration_min'])) and is_slot_free(normalized_date, start, int(service['duration_min'])):
             slots.append(minute_to_time(start))
     return web.json_response({'items': slots})
