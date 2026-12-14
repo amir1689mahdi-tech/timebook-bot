@@ -26,3 +26,11 @@ V5.2 — Root-cause fix for Mini App authentication and bot commands
 - Added standard-library unit tests for signed initData with/without `signature`,
   tampering, duplicate keys and expired authentication data.
 - Disabled caching for the Mini App HTML response to reduce stale WebView content.
+
+
+V5.4.1 — Backup recovery and deployment safety
+- Create the first encrypted off-server SQLite snapshot immediately after startup.
+- Fall back to older snapshots when the newest remote backup is corrupt or cannot be decrypted.
+- Remove stale SQLite WAL/SHM sidecars before replacing a database during restore.
+- Clarify that periodic health requests do not guarantee an always-on Render Free service.
+- Add automated tests for encrypted backup creation, recovery fallback, and newer-local-database protection.

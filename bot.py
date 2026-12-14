@@ -20,9 +20,10 @@ from aiohttp import web
 from dotenv import load_dotenv
 from telegram import (
     Update, BotCommand, KeyboardButton, ReplyKeyboardMarkup, ReplyKeyboardRemove,
-    InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo,
+    InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo, MenuButtonWebApp,
 )
 from auth import validate_init_data as validate_telegram_init_data
+import backup as remote_backup
 from telegram.ext import (
     Application, CommandHandler, MessageHandler, CallbackQueryHandler,
     ConversationHandler, ContextTypes, filters,
@@ -43,6 +44,8 @@ WORK_START = os.getenv('WORK_START', '09:00')
 WORK_END = os.getenv('WORK_END', '17:00')
 # Python weekday: Monday=0 ... Sunday=6. Iran work week: Saturday through Thursday.
 WORK_DAYS = {int(x) for x in os.getenv('WORK_DAYS', '5,6,0,1,2,3').split(',') if x.strip().isdigit()}
+BACKUP_SYNC_TOKEN = os.getenv('BACKUP_SYNC_TOKEN', '').strip()
+BACKUP_INTERVAL_SECONDS = max(120, int(os.getenv('BACKUP_INTERVAL_SECONDS', '900')))
 
 if not BOT_TOKEN or not WEBHOOK_SECRET or not BASE_URL or OWNER_ID <= 0:
     raise RuntimeError('BOT_TOKEN, WEBHOOK_SECRET, OWNER_ID and RENDER_EXTERNAL_URL (or PUBLIC_BASE_URL) are required.')
@@ -578,6 +581,13 @@ async def api_add_admin(request: web.Request):
             raise web.HTTPConflict(text='این کاربر از قبل مدیر است.')
         c.execute("INSERT INTO admins(user_id, role, added_at, added_by) VALUES(?, 'admin', ?, ?)", (target, now, actor['id']))
         c.execute('INSERT INTO admin_audit(actor_id,target_id,action,created_at) VALUES(?,?,?,?)', (actor['id'], target, 'add', now))
+    try:
+        await request.app['telegram'].bot.set_chat_menu_button(
+            chat_id=target,
+            menu_button=MenuButtonWebApp(text='پنل مدیریت', web_app=WebAppInfo(url=f'{BASE_URL}/admin')),
+        )
+    except Exception:
+        log.exception('Could not set Mini App menu button for newly added admin %s', target)
     return web.json_response({'ok': True, 'user_id': target})
 
 
@@ -711,6 +721,42 @@ async def api_update_service(request: web.Request):
     return web.json_response({'ok': True})
 
 
+async def sync_latest_backup(request: web.Request):
+    if not BACKUP_SYNC_TOKEN:
+        raise web.HTTPServiceUnavailable(text='همگام‌سازی پشتیبان روی سرور پیکربندی نشده است.')
+    supplied = request.headers.get('Authorization', '')
+    expected = f'Bearer {BACKUP_SYNC_TOKEN}'
+    if not hmac.compare_digest(supplied, expected):
+        raise web.HTTPUnauthorized()
+    if not remote_backup.configured():
+        raise web.HTTPServiceUnavailable(text='فضای ذخیره‌سازی پشتیبان پیکربندی نشده است.')
+    try:
+        info = await asyncio.to_thread(remote_backup.latest_download_info)
+    except Exception:
+        log.exception('Could not prepare local backup sync download')
+        raise web.HTTPServiceUnavailable(text='دریافت اطلاعات پشتیبان ممکن نشد.')
+    if not info:
+        return web.json_response({'available': False}, headers={'Cache-Control': 'no-store'})
+    return web.json_response({'available': True, **info}, headers={'Cache-Control': 'no-store'})
+
+
+async def backup_loop():
+    # Create the first snapshot immediately after startup. Waiting one full
+    # interval could leave a fresh ephemeral instance without any backup.
+    while True:
+        try:
+            if remote_backup.configured():
+                result = await asyncio.to_thread(remote_backup.create_and_upload, DATABASE_PATH)
+                log.info('Scheduled encrypted backup completed: %s', result['key'])
+            else:
+                log.warning('Remote backup is not configured; database has no off-server backup.')
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception('Scheduled encrypted backup failed')
+        await asyncio.sleep(BACKUP_INTERVAL_SECONDS)
+
+
 async def health(request: web.Request):
     # Lightweight readiness endpoint. External uptime monitors can request this URL.
     try:
@@ -750,6 +796,12 @@ async def telegram_webhook(request: web.Request):
 
 
 async def main():
+    # On a fresh/empty Render filesystem, restore the newest encrypted remote snapshot first.
+    try:
+        await asyncio.to_thread(remote_backup.restore_latest, DATABASE_PATH)
+    except Exception:
+        log.exception('Remote database restore failed; refusing to continue with a potentially empty database.')
+        raise
     init_db()
     application = Application.builder().token(BOT_TOKEN).concurrent_updates(False).build()
     conversation = ConversationHandler(
@@ -784,6 +836,16 @@ async def main():
     except Exception:
         # Command menu registration is helpful but must not prevent bot startup.
         log.exception('Could not register Telegram command menu; handlers remain active')
+    # The Telegram Menu button is separate from the slash-command list. Set it
+    # in each existing administrator's private chat so it opens the Mini App.
+    for admin_id in active_admin_ids():
+        try:
+            await application.bot.set_chat_menu_button(
+                chat_id=admin_id,
+                menu_button=MenuButtonWebApp(text='پنل مدیریت', web_app=WebAppInfo(url=f'{BASE_URL}/admin')),
+            )
+        except Exception:
+            log.exception('Could not set Telegram Menu button for admin %s', admin_id)
     await application.start()
     # Do not drop pending updates on each restart; this can silently discard user messages.
     await application.bot.set_webhook(url=f'{BASE_URL}/{WEBHOOK_PATH}', secret_token=WEBHOOK_SECRET,
@@ -792,6 +854,7 @@ async def main():
     app = web.Application(client_max_size=1024 * 1024)
     app['telegram'] = application
     app.router.add_get('/healthz', health)
+    app.router.add_get('/sync/latest', sync_latest_backup)
     app.router.add_get('/readyz', health)
     app.router.add_post(f'/{WEBHOOK_PATH}', telegram_webhook)
     app.router.add_get('/admin', admin_page)
@@ -809,10 +872,16 @@ async def main():
     await runner.setup()
     site = web.TCPSite(runner, '0.0.0.0', PORT)
     await site.start()
+    backup_task = asyncio.create_task(backup_loop(), name='timebook-remote-backups')
     log.info('Time Book dental webhook and admin Mini App started on port %s', PORT)
     try:
         await asyncio.Event().wait()
     finally:
+        backup_task.cancel()
+        try:
+            await backup_task
+        except asyncio.CancelledError:
+            pass
         await runner.cleanup()
         await application.stop()
         await application.shutdown()
