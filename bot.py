@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+from html import escape as html_escape
 import hashlib
 import hmac
 import json
@@ -41,6 +43,16 @@ OWNER_ID_RAW = os.getenv('OWNER_ID', '').strip()
 OWNER_ID = int(OWNER_ID_RAW) if OWNER_ID_RAW.isdigit() else 0
 LEGACY_ADMIN_IDS = {int(x.strip()) for x in os.getenv('ADMIN_IDS', '').split(',') if x.strip().isdigit()}
 BASE_URL = (os.getenv('RENDER_EXTERNAL_URL', '') or os.getenv('PUBLIC_BASE_URL', '')).rstrip('/')
+CLINIC_NAME = os.getenv('CLINIC_NAME', 'مطب دندان‌پزشکی').strip()
+CLINIC_DOCTOR = os.getenv('CLINIC_DOCTOR', 'اطلاعات پزشک توسط مطب تکمیل می‌شود').strip()
+CLINIC_SPECIALTY = os.getenv('CLINIC_SPECIALTY', 'دندان‌پزشکی').strip()
+CLINIC_ADDRESS = os.getenv('CLINIC_ADDRESS', 'نشانی مطب هنوز ثبت نشده است').strip()
+CLINIC_PHONE = os.getenv('CLINIC_PHONE', 'شماره تماس مطب هنوز ثبت نشده است').strip()
+CLINIC_HOURS = os.getenv('CLINIC_HOURS', 'ساعات پذیرش هنوز ثبت نشده است').strip()
+CLINIC_DESCRIPTION = os.getenv('CLINIC_DESCRIPTION', 'برای مراجعه به مطب، خدمت موردنظر و زمان مناسب را به‌صورت آنلاین انتخاب کنید.').strip()
+WEB_ADMIN_EMAIL = os.getenv('WEB_ADMIN_EMAIL', '').strip()
+WEB_ADMIN_PASSWORD = os.getenv('WEB_ADMIN_PASSWORD', '')
+WEB_SESSION_SECRET = os.getenv('WEB_SESSION_SECRET', '').strip()
 PORT = int(os.getenv('PORT', '10000'))
 TZ = ZoneInfo('Asia/Tehran')
 WORK_START = os.getenv('WORK_START', '09:00')
@@ -48,10 +60,13 @@ WORK_END = os.getenv('WORK_END', '17:00')
 # Python weekday: Monday=0 ... Sunday=6. Iran work week: Saturday through Thursday.
 WORK_DAYS = {int(x) for x in os.getenv('WORK_DAYS', '5,6,0,1,2,3').split(',') if x.strip().isdigit()}
 
-if not BOT_TOKEN or not WEBHOOK_SECRET or not BASE_URL or OWNER_ID <= 0:
-    raise RuntimeError('BOT_TOKEN, WEBHOOK_SECRET, OWNER_ID and RENDER_EXTERNAL_URL (or PUBLIC_BASE_URL) are required.')
-if not re.fullmatch(r'[A-Za-z0-9_-]{1,256}', WEBHOOK_SECRET):
+BOT_ENABLED = bool(BOT_TOKEN)
+if BOT_ENABLED and (not WEBHOOK_SECRET or not BASE_URL or OWNER_ID <= 0):
+    raise RuntimeError('When Telegram is enabled, WEBHOOK_SECRET, OWNER_ID and a public base URL are required.')
+if BOT_ENABLED and not re.fullmatch(r'[A-Za-z0-9_-]{1,256}', WEBHOOK_SECRET):
     raise RuntimeError('WEBHOOK_SECRET must contain only letters, numbers, _ or -.')
+if WEB_SESSION_SECRET and len(WEB_SESSION_SECRET) < 32:
+    raise RuntimeError('WEB_SESSION_SECRET must be at least 32 characters.')
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s | %(levelname)s | %(name)s | %(message)s')
 # HTTP client INFO logs include full Telegram API URLs, which contain the bot token.
@@ -670,6 +685,8 @@ async def require_owner(request: web.Request):
 
 
 def validate_init_data(init_data: str):
+    if not BOT_TOKEN:
+        return None
     user, error = validate_telegram_init_data(init_data, BOT_TOKEN)
     if error:
         # Never log the raw initData, user payload, or bot token.
@@ -677,15 +694,102 @@ def validate_init_data(init_data: str):
     return user
 
 
+def create_web_session(payload: dict[str, Any]) -> str:
+    raw = json.dumps(payload, separators=(',', ':'), sort_keys=True).encode('utf-8')
+    body = base64.urlsafe_b64encode(raw).decode('ascii').rstrip('=')
+    signature = hmac.new(WEB_SESSION_SECRET.encode('utf-8'), body.encode('ascii'), hashlib.sha256).digest()
+    sig = base64.urlsafe_b64encode(signature).decode('ascii').rstrip('=')
+    return f'{body}.{sig}'
+
+
+def read_web_session(request: web.Request) -> dict[str, Any] | None:
+    if not WEB_SESSION_SECRET:
+        return None
+    token = request.cookies.get('tb_admin_session', '')
+    if not token or '.' not in token or len(token) > 4096:
+        return None
+    body, supplied_sig = token.split('.', 1)
+    expected = hmac.new(WEB_SESSION_SECRET.encode('utf-8'), body.encode('ascii', errors='ignore'), hashlib.sha256).digest()
+    expected_sig = base64.urlsafe_b64encode(expected).decode('ascii').rstrip('=')
+    if not hmac.compare_digest(supplied_sig, expected_sig):
+        return None
+    try:
+        raw = base64.urlsafe_b64decode(body + '=' * (-len(body) % 4))
+        payload = json.loads(raw)
+        if not isinstance(payload, dict) or int(payload.get('exp', 0)) < int(time.time()):
+            return None
+        if not isinstance(payload.get('uid'), int) or not isinstance(payload.get('csrf'), str):
+            return None
+        return payload
+    except (ValueError, TypeError, json.JSONDecodeError):
+        return None
+
+
+def set_web_session_cookie(response: web.StreamResponse, token: str, request: web.Request) -> None:
+    secure = BASE_URL.startswith('https://') or request.headers.get('X-Forwarded-Proto', '').lower() == 'https'
+    response.set_cookie('tb_admin_session', token, max_age=8 * 60 * 60, httponly=True,
+                        secure=secure, samesite='Strict', path='/')
+
+
+async def api_web_login(request: web.Request):
+    if not WEB_ADMIN_EMAIL or not WEB_ADMIN_PASSWORD or not WEB_SESSION_SECRET:
+        raise web.HTTPServiceUnavailable(text='ورود وب هنوز پیکربندی نشده است. تنظیمات حساب مدیر باید در سرور تکمیل شود.')
+    ip = request.remote or 'unknown'
+    now = time.time()
+    attempts = [stamp for stamp in request.app['web_login_attempts'].get(ip, []) if now - stamp < 900]
+    if len(attempts) >= 5:
+        raise web.HTTPTooManyRequests(text='تلاش‌های ورود بیش از حد است. ۱۵ دقیقه دیگر دوباره تلاش کنید.')
+    attempts.append(now)
+    request.app['web_login_attempts'][ip] = attempts
+    try:
+        body = await request.json()
+        email = str(body.get('email', '')).strip()
+        password = str(body.get('password', ''))
+    except Exception:
+        raise web.HTTPBadRequest(text='اطلاعات ورود معتبر نیست.')
+    valid_email = hmac.compare_digest(email.casefold(), WEB_ADMIN_EMAIL.casefold())
+    valid_password = hmac.compare_digest(password, WEB_ADMIN_PASSWORD)
+    if not (valid_email and valid_password):
+        raise web.HTTPUnauthorized(text='ایمیل یا رمز عبور صحیح نیست.')
+    request.app['web_login_attempts'][ip] = []
+    csrf = secrets.token_urlsafe(32)
+    token = create_web_session({'uid': OWNER_ID, 'exp': int(now) + 8 * 60 * 60, 'csrf': csrf})
+    response = web.json_response({'ok': True})
+    set_web_session_cookie(response, token, request)
+    return response
+
+
+async def api_web_me(request: web.Request):
+    session = read_web_session(request)
+    if not session or not is_admin(session['uid']):
+        raise web.HTTPUnauthorized(text='نشست ورود معتبر نیست.')
+    return web.json_response({'ok': True, 'csrf': session['csrf']})
+
+
+async def api_web_logout(request: web.Request):
+    session = read_web_session(request)
+    if session and not hmac.compare_digest(session['csrf'], request.headers.get('X-CSRF-Token', '')):
+        raise web.HTTPForbidden(text='درخواست تأیید نشد.')
+    response = web.json_response({'ok': True})
+    response.del_cookie('tb_admin_session', path='/')
+    return response
+
+
 async def require_admin(request: web.Request):
+    session = read_web_session(request)
+    if session:
+        if not is_admin(session['uid']):
+            raise web.HTTPUnauthorized(text='این حساب در فهرست مدیران مجاز نیست.')
+        if request.method not in ('GET', 'HEAD', 'OPTIONS') and not hmac.compare_digest(
+            session['csrf'], request.headers.get('X-CSRF-Token', '')
+        ):
+            raise web.HTTPForbidden(text='درخواست تأیید نشد. صفحه را تازه‌سازی کنید.')
+        return {'id': session['uid'], 'auth_method': 'web'}
     init_data = request.headers.get('X-Telegram-Init-Data', '')
     user = validate_init_data(init_data)
     if not user or not isinstance(user.get('id'), int):
-        if not init_data:
-            log.warning('Mini App request has no initData; open the panel inside Telegram')
-        raise web.HTTPUnauthorized(text='اطلاعات هویت تلگرام دریافت یا تأیید نشد. پنل را از داخل تلگرام باز کن.')
+        raise web.HTTPUnauthorized(text='برای ورود به پنل، از حساب مدیر وب استفاده کنید.')
     if not is_admin(user['id']):
-        log.warning('Mini App user is authenticated but is not in admins table (user_id=%s)', user['id'])
         raise web.HTTPUnauthorized(text='این حساب تلگرام در فهرست مدیران ثبت نشده است.')
     return user
 
@@ -698,11 +802,31 @@ async def admin_page(request: web.Request):
 
 
 
+def render_clinic_template(filename: str) -> str:
+    path = os.path.join(os.path.dirname(__file__), filename)
+    with open(path, 'r', encoding='utf-8') as file:
+        content = file.read()
+    phone_tel = re.sub(r'[^0-9+]', '', CLINIC_PHONE)
+    values = {
+        '{{CLINIC_NAME}}': html_escape(CLINIC_NAME),
+        '{{CLINIC_DOCTOR}}': html_escape(CLINIC_DOCTOR),
+        '{{CLINIC_SPECIALTY}}': html_escape(CLINIC_SPECIALTY),
+        '{{CLINIC_ADDRESS}}': html_escape(CLINIC_ADDRESS),
+        '{{CLINIC_PHONE}}': html_escape(CLINIC_PHONE),
+        '{{CLINIC_PHONE_TEL}}': html_escape(phone_tel),
+        '{{CLINIC_HOURS}}': html_escape(CLINIC_HOURS),
+        '{{CLINIC_DESCRIPTION}}': html_escape(CLINIC_DESCRIPTION),
+        '{{SITE_URL}}': html_escape(BASE_URL or ''),
+        '{{YEAR}}': str(datetime.now(TZ).year),
+    }
+    for key, value in values.items():
+        content = content.replace(key, value)
+    return content
+
+
 async def home_page(request: web.Request):
-    return web.FileResponse(
-        os.path.join(os.path.dirname(__file__), 'index.html'),
-        headers={'Cache-Control': 'no-cache'},
-    )
+    return web.Response(text=render_clinic_template('index.html'), content_type='text/html',
+                        headers={'Cache-Control': 'no-cache'} )
 
 
 async def robots_page(request: web.Request):
@@ -716,10 +840,8 @@ async def sitemap_page(request: web.Request):
 
 
 async def booking_page(request: web.Request):
-    return web.FileResponse(
-        os.path.join(os.path.dirname(__file__), 'booking.html'),
-        headers={'Cache-Control': 'no-store, no-cache, must-revalidate, max-age=0', 'Pragma': 'no-cache'},
-    )
+    return web.Response(text=render_clinic_template('booking.html'), content_type='text/html',
+                        headers={'Cache-Control': 'no-store, no-cache, must-revalidate, max-age=0', 'Pragma': 'no-cache'})
 
 
 async def api_public_services(request: web.Request):
@@ -836,12 +958,13 @@ async def api_public_booking(request: web.Request):
         f'نام: {full_name}\nشماره: {phone}\nخدمت: {service["title"]}\n'
         f'تاریخ: {jdate}\nساعت: {minute_to_time(start)} تا {minute_to_time(start + duration)}'
     )
-    bot = request.app['telegram'].bot
-    for admin_id in active_admin_ids():
-        try:
-            await bot.send_message(admin_id, message)
-        except Exception:
-            log.exception('Could not notify admin %s about web booking', admin_id)
+    telegram_app = request.app.get('telegram')
+    if telegram_app:
+        for admin_id in active_admin_ids():
+            try:
+                await telegram_app.bot.send_message(admin_id, message)
+            except Exception:
+                log.exception('Could not notify admin %s about web booking', admin_id)
 
     return web.json_response({
         'ok': True, 'code': f'TB-{request_id:05d}', 'service': service['title'],
@@ -1128,49 +1251,45 @@ async def telegram_webhook(request: web.Request):
 
 async def main():
     init_db()
-    application = Application.builder().token(BOT_TOKEN).concurrent_updates(False).build()
-    conversation = ConversationHandler(
-        entry_points=[CommandHandler('start', start)],
-        states={
-            CONSENT: [CallbackQueryHandler(consent_choice, pattern=r'^consent_(yes|no)$')],
-            NAME: [MessageHandler(filters.TEXT & ~filters.COMMAND, receive_name)],
-            PHONE: [MessageHandler(filters.CONTACT, receive_phone), MessageHandler(filters.TEXT & ~filters.COMMAND, receive_phone)],
-            DESCRIPTION: [MessageHandler(filters.TEXT & ~filters.COMMAND, receive_description)],
-            APPOINTMENT_DATETIME: [MessageHandler(filters.TEXT & ~filters.COMMAND, receive_appointment_datetime)],
-            CONFIRM: [CallbackQueryHandler(confirm_appointment, pattern=r'^booking_(yes|no)$')],
-        },
-        fallbacks=[CommandHandler('cancel', cancel)], allow_reentry=True, per_chat=True, per_user=True)
-    # Register utility/admin commands in a higher-priority group so they remain
-    # available even while the user is part-way through the booking conversation.
-    application.add_handler(CommandHandler(['myid', 'id'], myid), group=-1)
-    application.add_handler(CommandHandler('admin', admin), group=-1)
-    application.add_handler(CommandHandler('requests', requests_cmd), group=-1)
-    application.add_handler(CommandHandler('stats', stats_cmd), group=-1)
-    application.add_handler(conversation, group=0)
-
-    await application.initialize()
-    try:
-        # Keep every handler active, but show only /start in Telegram's command menu.
-        await application.bot.set_my_commands([
-            BotCommand('start', 'شروع ثبت درخواست و نوبت'),
-        ])
-    except Exception:
-        # Command menu registration is helpful but must not prevent bot startup.
-        log.exception('Could not register Telegram command menu; handlers remain active')
-    await application.start()
-    # Do not drop pending updates on each restart; this can silently discard user messages.
-    await application.bot.set_webhook(url=f'{BASE_URL}/{WEBHOOK_PATH}', secret_token=WEBHOOK_SECRET,
-                                      allowed_updates=Update.ALL_TYPES, drop_pending_updates=False)
+    application = None
+    if BOT_TOKEN:
+        application = Application.builder().token(BOT_TOKEN).concurrent_updates(False).build()
+        conversation = ConversationHandler(
+            entry_points=[CommandHandler('start', start)],
+            states={
+                CONSENT: [CallbackQueryHandler(consent_choice, pattern=r'^consent_(yes|no)$')],
+                NAME: [MessageHandler(filters.TEXT & ~filters.COMMAND, receive_name)],
+                PHONE: [MessageHandler(filters.CONTACT, receive_phone), MessageHandler(filters.TEXT & ~filters.COMMAND, receive_phone)],
+                DESCRIPTION: [MessageHandler(filters.TEXT & ~filters.COMMAND, receive_description)],
+                APPOINTMENT_DATETIME: [MessageHandler(filters.TEXT & ~filters.COMMAND, receive_appointment_datetime)],
+                CONFIRM: [CallbackQueryHandler(confirm_appointment, pattern=r'^booking_(yes|no)$')],
+            },
+            fallbacks=[CommandHandler('cancel', cancel)], allow_reentry=True, per_chat=True, per_user=True)
+        application.add_handler(CommandHandler(['myid', 'id'], myid), group=-1)
+        application.add_handler(CommandHandler('admin', admin), group=-1)
+        application.add_handler(CommandHandler('requests', requests_cmd), group=-1)
+        application.add_handler(CommandHandler('stats', stats_cmd), group=-1)
+        application.add_handler(conversation, group=0)
+        await application.initialize()
+        try:
+            await application.bot.set_my_commands([BotCommand('start', 'شروع ثبت درخواست و نوبت')])
+        except Exception:
+            log.exception('Could not register Telegram command menu; handlers remain active')
+        await application.start()
+        await application.bot.set_webhook(url=f'{BASE_URL}/{WEBHOOK_PATH}', secret_token=WEBHOOK_SECRET,
+                                          allowed_updates=Update.ALL_TYPES, drop_pending_updates=False)
 
     app = web.Application(client_max_size=45 * 1024 * 1024)
     app['telegram'] = application
+    app['public_booking_attempts'] = {}
+    app['web_login_attempts'] = {}
     app.router.add_get('/', home_page)
     app.router.add_get('/robots.txt', robots_page)
     app.router.add_get('/sitemap.xml', sitemap_page)
     app.router.add_get('/healthz', health)
     app.router.add_get('/readyz', health)
-    app.router.add_post(f'/{WEBHOOK_PATH}', telegram_webhook)
-    app['public_booking_attempts'] = {}
+    if application:
+        app.router.add_post(f'/{WEBHOOK_PATH}', telegram_webhook)
     app.router.add_get('/booking', booking_page)
     app.router.add_get('/api/public/services', api_public_services)
     app.router.add_get('/api/public/slots', api_public_slots)
@@ -1179,6 +1298,9 @@ async def main():
     app.router.add_get('/api/sync/export', api_sync_export)
     app.router.add_get('/api/sync/files/{fid}', api_sync_file)
     app.router.add_get('/admin', admin_page)
+    app.router.add_post('/api/web/login', api_web_login)
+    app.router.add_get('/api/web/me', api_web_me)
+    app.router.add_post('/api/web/logout', api_web_logout)
     app.router.add_get('/api/admin/stats', api_stats)
     app.router.add_get('/api/admin/requests', api_requests)
     app.router.add_post('/api/admin/requests/{rid}/status', api_update_status)
@@ -1189,17 +1311,20 @@ async def main():
     app.router.add_get('/api/admin/admins', api_admins)
     app.router.add_post('/api/admin/admins', api_add_admin)
     app.router.add_delete('/api/admin/admins/{uid}', api_remove_admin)
+
     runner = web.AppRunner(app)
     await runner.setup()
     site = web.TCPSite(runner, '0.0.0.0', PORT)
     await site.start()
-    log.info('Time Book dental webhook and admin Mini App started on port %s', PORT)
+    mode = 'web + Telegram' if application else 'independent web'
+    log.info('TimeBook %s service started on port %s', mode, PORT)
     try:
         await asyncio.Event().wait()
     finally:
         await runner.cleanup()
-        await application.stop()
-        await application.shutdown()
+        if application:
+            await application.stop()
+            await application.shutdown()
 
 
 if __name__ == '__main__':
