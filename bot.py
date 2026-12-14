@@ -1240,18 +1240,144 @@ async def api_services(request: web.Request):
     return web.json_response({'items': [dict(r) for r in rows]})
 
 
+async def api_clinic_settings(request: web.Request):
+    await require_admin(request)
+    with db() as c:
+        settings = {r['key']: r['value'] for r in c.execute('SELECT key,value FROM clinic_settings').fetchall()}
+        hours = [dict(r) for r in c.execute('SELECT weekday,is_open,start_time,end_time FROM weekly_hours ORDER BY weekday').fetchall()]
+        exceptions = [dict(r) for r in c.execute('SELECT jalali_date,is_open,start_time,end_time,note FROM hour_exceptions ORDER BY jalali_date DESC LIMIT 90').fetchall()]
+    return web.json_response({'settings': settings, 'weekly_hours': hours, 'exceptions': exceptions})
+
+
+async def api_public_clinic(request: web.Request):
+    with db() as c:
+        settings = {r['key']: r['value'] for r in c.execute('SELECT key,value FROM clinic_settings').fetchall()}
+        hours = [dict(r) for r in c.execute('SELECT weekday,is_open,start_time,end_time FROM weekly_hours ORDER BY weekday').fetchall()]
+    return web.json_response({'settings': settings, 'weekly_hours': hours}, headers={'Cache-Control': 'public, max-age=60'})
+
+
+async def api_update_clinic_settings(request: web.Request):
+    await require_admin(request)
+    try:
+        body = await request.json()
+    except Exception:
+        raise web.HTTPBadRequest(text='اطلاعات مطب معتبر نیست.')
+    allowed = {'clinic_name': 120, 'doctor': 120, 'specialty': 120, 'address': 300, 'phone': 40, 'description': 1000}
+    now = datetime.now(TZ).isoformat(timespec='seconds')
+    with transaction(immediate=True) as c:
+        for key, max_len in allowed.items():
+            if key in body:
+                value = str(body[key] or '').strip()
+                if len(value) > max_len:
+                    raise web.HTTPBadRequest(text='طول یکی از فیلدها بیش از حد مجاز است.')
+                c.execute('INSERT INTO clinic_settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value', (key, value))
+        c.execute('INSERT INTO app_meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value', ('clinic_settings_updated_at', now))
+    return web.json_response({'ok': True})
+
+
+async def api_update_weekly_hours(request: web.Request):
+    await require_admin(request)
+    try:
+        body = await request.json()
+        items = body.get('items')
+        if not isinstance(items, list) or len(items) != 7:
+            raise ValueError()
+        normalized = []
+        seen = set()
+        for item in items:
+            weekday = int(item['weekday'])
+            opened = bool(item['is_open'])
+            start_time = str(item.get('start_time') or '09:00')
+            end_time = str(item.get('end_time') or '17:00')
+            if weekday not in range(7) or weekday in seen:
+                raise ValueError()
+            seen.add(weekday)
+            if opened and time_to_minute(end_time) <= time_to_minute(start_time):
+                raise ValueError()
+            normalized.append((weekday, 1 if opened else 0, start_time, end_time))
+        if len(seen) != 7:
+            raise ValueError()
+    except Exception:
+        raise web.HTTPBadRequest(text='برنامه هفتگی معتبر نیست. برای هر هفت روز ساعت صحیح وارد کن.')
+    with transaction(immediate=True) as c:
+        for item in normalized:
+            c.execute('INSERT INTO weekly_hours(weekday,is_open,start_time,end_time) VALUES(?,?,?,?) ON CONFLICT(weekday) DO UPDATE SET is_open=excluded.is_open,start_time=excluded.start_time,end_time=excluded.end_time', item)
+    return web.json_response({'ok': True})
+
+
+async def api_upsert_hour_exception(request: web.Request):
+    await require_admin(request)
+    try:
+        body = await request.json()
+        jd = jdatetime.date(*map(int, normalize_digits(str(body.get('jalali_date',''))).split('/')))
+        jdate = f'{jd.year:04d}/{jd.month:02d}/{jd.day:02d}'
+        opened = bool(body.get('is_open'))
+        start_time = str(body.get('start_time') or '09:00')
+        end_time = str(body.get('end_time') or '17:00')
+        note = str(body.get('note') or '').strip()[:200]
+        if opened and time_to_minute(end_time) <= time_to_minute(start_time):
+            raise ValueError()
+    except Exception:
+        raise web.HTTPBadRequest(text='تاریخ یا ساعت استثنا معتبر نیست.')
+    with transaction(immediate=True) as c:
+        c.execute('INSERT INTO hour_exceptions(jalali_date,is_open,start_time,end_time,note) VALUES(?,?,?,?,?) ON CONFLICT(jalali_date) DO UPDATE SET is_open=excluded.is_open,start_time=excluded.start_time,end_time=excluded.end_time,note=excluded.note', (jdate, 1 if opened else 0, start_time if opened else None, end_time if opened else None, note))
+    return web.json_response({'ok': True, 'jalali_date': jdate})
+
+
+async def api_delete_hour_exception(request: web.Request):
+    await require_admin(request)
+    jdate = normalize_digits(request.match_info['jdate'])
+    with transaction(immediate=True) as c:
+        cur = c.execute('DELETE FROM hour_exceptions WHERE jalali_date=?', (jdate,))
+        if cur.rowcount == 0:
+            raise web.HTTPNotFound(text='استثنا پیدا نشد.')
+    return web.json_response({'ok': True})
+
+
+async def api_create_service(request: web.Request):
+    await require_admin(request)
+    try:
+        body = await request.json()
+        title = str(body.get('title') or '').strip()
+        duration = int(body.get('duration_min'))
+        key = re.sub(r'[^a-z0-9_]+', '_', normalize_digits(title.lower()).replace(' ', '_')).strip('_')
+        if not key:
+            key = 'custom_' + secrets.token_hex(4)
+        if len(title) < 2 or len(title) > 100 or not 5 <= duration <= 240:
+            raise ValueError()
+    except Exception:
+        raise web.HTTPBadRequest(text='نام خدمت و مدت ۵ تا ۲۴۰ دقیقه معتبر نیست.')
+    with transaction(immediate=True) as c:
+        if c.execute('SELECT 1 FROM services WHERE service_key=?', (key,)).fetchone():
+            key = key + '_' + secrets.token_hex(3)
+        c.execute('INSERT INTO services(service_key,title,duration_min,enabled) VALUES(?,?,?,1)', (key, title, duration))
+    return web.json_response({'ok': True, 'service_key': key}, status=201)
+
+
+async def api_delete_service(request: web.Request):
+    await require_admin(request)
+    key = request.match_info['key']
+    with transaction(immediate=True) as c:
+        cur = c.execute('UPDATE services SET enabled=0 WHERE service_key=?', (key,))
+        if cur.rowcount == 0:
+            raise web.HTTPNotFound(text='خدمت پیدا نشد.')
+    return web.json_response({'ok': True})
+
+
 async def api_update_service(request: web.Request):
     await require_admin(request)
     key = request.match_info['key']
     try:
         body = await request.json()
         duration = int(body.get('duration_min'))
+        title = str(body.get('title') or '').strip()
+        enabled = 1 if body.get('enabled', True) else 0
     except Exception:
-        raise web.HTTPBadRequest(text='مدت زمان معتبر نیست.')
-    if not 5 <= duration <= 240:
-        raise web.HTTPBadRequest(text='مدت باید بین ۵ تا ۲۴۰ دقیقه باشد.')
+        raise web.HTTPBadRequest(text='اطلاعات خدمت معتبر نیست.')
+    if not 5 <= duration <= 240 or (title and len(title) > 100):
+        raise web.HTTPBadRequest(text='نام یا مدت خدمت معتبر نیست.')
     with transaction(immediate=True) as c:
-        cur = c.execute('UPDATE services SET duration_min=? WHERE service_key=?', (duration, key))
+        cur = c.execute('UPDATE services SET duration_min=?, title=CASE WHEN ?=\'\' THEN title ELSE ? END, enabled=? WHERE service_key=?', (duration, title, title, enabled, key))
         if cur.rowcount == 0:
             raise web.HTTPNotFound(text='خدمت پیدا نشد.')
     return web.json_response({'ok': True})
@@ -1338,6 +1464,7 @@ async def main():
         app.router.add_post(f'/{WEBHOOK_PATH}', telegram_webhook)
     app.router.add_get('/booking', booking_page)
     app.router.add_get('/api/public/services', api_public_services)
+    app.router.add_get('/api/public/clinic', api_public_clinic)
     app.router.add_get('/api/public/slots', api_public_slots)
     app.router.add_post('/api/public/bookings', api_public_booking)
     app.router.add_post('/api/public/bookings/files', api_public_uploads)
@@ -1353,6 +1480,13 @@ async def main():
     app.router.add_get('/api/admin/appointments', api_appointments)
     app.router.add_post('/api/admin/appointments/{aid}/cancel', api_cancel_appointment)
     app.router.add_get('/api/admin/services', api_services)
+    app.router.add_post('/api/admin/services', api_create_service)
+    app.router.add_delete('/api/admin/services/{key}', api_delete_service)
+    app.router.add_get('/api/admin/clinic', api_clinic_settings)
+    app.router.add_post('/api/admin/clinic', api_update_clinic_settings)
+    app.router.add_post('/api/admin/weekly-hours', api_update_weekly_hours)
+    app.router.add_post('/api/admin/hour-exceptions', api_upsert_hour_exception)
+    app.router.add_delete('/api/admin/hour-exceptions/{jdate}', api_delete_hour_exception)
     app.router.add_post('/api/admin/services/{key}', api_update_service)
     app.router.add_get('/api/admin/admins', api_admins)
     app.router.add_post('/api/admin/admins', api_add_admin)
