@@ -15,6 +15,10 @@ services:
         sync: false
       - key: DB_PATH
         value: timebook.db
+      - key: DATABASE_URL
+        sync: false
+      - key: SYNC_API_TOKEN
+        sync: false
       - key: WORK_START
         value: 09:00
       - key: WORK_END

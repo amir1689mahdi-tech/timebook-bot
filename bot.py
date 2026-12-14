@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import sqlite3
 import psycopg
 import time
@@ -35,6 +36,7 @@ WEBHOOK_SECRET = os.getenv('WEBHOOK_SECRET', '').strip()
 WEBHOOK_PATH = os.getenv('WEBHOOK_PATH', 'timebook-webhook').strip().strip('/')
 DATABASE_PATH = os.getenv('DB_PATH', 'timebook.db')
 DATABASE_URL = os.getenv('DATABASE_URL', '').strip()
+SYNC_API_TOKEN = os.getenv('SYNC_API_TOKEN', '').strip()
 OWNER_ID_RAW = os.getenv('OWNER_ID', '').strip()
 OWNER_ID = int(OWNER_ID_RAW) if OWNER_ID_RAW.isdigit() else 0
 LEGACY_ADMIN_IDS = {int(x.strip()) for x in os.getenv('ADMIN_IDS', '').split(',') if x.strip().isdigit()}
@@ -171,7 +173,8 @@ def init_postgres_db() -> None:
             description TEXT NOT NULL,
             category TEXT NOT NULL,
             created_at TEXT NOT NULL,
-            status TEXT NOT NULL DEFAULT 'new'
+            status TEXT NOT NULL DEFAULT 'new',
+            upload_token_hash TEXT
         )""")
         c.execute("""CREATE TABLE IF NOT EXISTS admins (
             user_id BIGINT PRIMARY KEY,
@@ -199,6 +202,12 @@ def init_postgres_db() -> None:
             status TEXT NOT NULL DEFAULT 'confirmed' CHECK(status IN ('confirmed','cancelled')),
             created_at TEXT NOT NULL,
             CHECK(end_minute > start_minute)
+        )""")
+        c.execute("""CREATE TABLE IF NOT EXISTS booking_files (
+            id BIGSERIAL PRIMARY KEY,
+            request_id BIGINT NOT NULL REFERENCES requests(id) ON DELETE CASCADE,
+            filename TEXT NOT NULL, content_type TEXT NOT NULL,
+            file_data BYTEA NOT NULL, uploaded_at TEXT NOT NULL
         )""")
         c.execute("CREATE INDEX IF NOT EXISTS idx_appointments_date_status ON appointments(jalali_date, status, start_minute, end_minute)")
         c.execute("""CREATE TABLE IF NOT EXISTS telegram_updates (
@@ -230,11 +239,20 @@ def init_db() -> None:
             description TEXT NOT NULL,
             category TEXT NOT NULL,
             created_at TEXT NOT NULL,
-            status TEXT NOT NULL DEFAULT 'new'
+            status TEXT NOT NULL DEFAULT 'new',
+            upload_token_hash TEXT
         )''')
         cols = {row['name'] for row in c.execute('PRAGMA table_info(requests)')}
         if 'status' not in cols:
             c.execute("ALTER TABLE requests ADD COLUMN status TEXT NOT NULL DEFAULT 'new'")
+        if 'upload_token_hash' not in cols:
+            c.execute("ALTER TABLE requests ADD COLUMN upload_token_hash TEXT")
+        c.execute('''CREATE TABLE IF NOT EXISTS booking_files (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            request_id INTEGER NOT NULL REFERENCES requests(id) ON DELETE CASCADE,
+            filename TEXT NOT NULL, content_type TEXT NOT NULL,
+            file_data BLOB NOT NULL, uploaded_at TEXT NOT NULL
+        )''')
         c.execute('''CREATE TABLE IF NOT EXISTS admins (
             user_id INTEGER PRIMARY KEY,
             role TEXT NOT NULL CHECK(role IN ('owner','admin')),
@@ -774,11 +792,13 @@ async def api_public_booking(request: web.Request):
         with transaction(immediate=True) as c:
             if find_appointment_conflict(jdate, start, start + duration, c):
                 raise ValueError('conflict')
+            upload_token = secrets.token_urlsafe(32)
+            upload_token_hash = hashlib.sha256(upload_token.encode('utf-8')).hexdigest()
             cur = c.execute(
                 '''INSERT INTO requests
-                (telegram_user_id, username, full_name, phone, description, category, created_at, status)
-                VALUES (0, NULL, ?, ?, ?, ?, ?, 'new')''',
-                (full_name, phone, note, service['title'], now),
+                (telegram_user_id, username, full_name, phone, description, category, created_at, status, upload_token_hash)
+                VALUES (0, NULL, ?, ?, ?, ?, ?, 'new', ?)''',
+                (full_name, phone, note, service['title'], now, upload_token_hash),
             )
             cur = c.execute('SELECT currval(pg_get_serial_sequence(\'requests\', \'id\')) AS id') if DATABASE_URL else cur
             request_id = cur.fetchone()['id'] if DATABASE_URL else cur.lastrowid
@@ -806,8 +826,89 @@ async def api_public_booking(request: web.Request):
     return web.json_response({
         'ok': True, 'code': f'TB-{request_id:05d}', 'service': service['title'],
         'date': jdate, 'start_time': minute_to_time(start),
-        'end_time': minute_to_time(start + duration),
+        'end_time': minute_to_time(start + duration), 'upload_token': upload_token,
     }, status=201)
+
+
+
+async def api_public_uploads(request: web.Request):
+    reader = await request.multipart()
+    upload_token = ''
+    uploads = []
+    while True:
+        part = await reader.next()
+        if part is None:
+            break
+        if part.name == 'upload_token':
+            upload_token = (await part.text()).strip()
+        elif part.name == 'files':
+            filename = os.path.basename(part.filename or 'attachment')
+            content_type = (part.headers.get('Content-Type') or '').lower()
+            data = await part.read(decode=False)
+            if not data:
+                continue
+            if len(data) > 8 * 1024 * 1024:
+                raise web.HTTPRequestEntityTooLarge(max_size=8 * 1024 * 1024, actual_size=len(data))
+            allowed = {'.pdf': 'application/pdf', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png'}
+            extension = os.path.splitext(filename)[1].lower()
+            if extension not in allowed or content_type not in (allowed[extension], 'application/octet-stream'):
+                raise web.HTTPBadRequest(text='فقط فایل PDF یا تصویر JPG و PNG پذیرفته می‌شود.')
+            uploads.append((filename[:180], allowed[extension], data))
+            if len(uploads) > 5:
+                raise web.HTTPBadRequest(text='حداکثر ۵ فایل می‌توانی بارگذاری کنی.')
+    if not upload_token or not uploads:
+        raise web.HTTPBadRequest(text='توکن بارگذاری یا فایل معتبر نیست.')
+    token_hash = hashlib.sha256(upload_token.encode('utf-8')).hexdigest()
+    now = datetime.now(TZ).isoformat(timespec='seconds')
+    with transaction(immediate=True) as c:
+        row = c.execute('SELECT id FROM requests WHERE upload_token_hash=?', (token_hash,)).fetchone()
+        if not row:
+            raise web.HTTPUnauthorized(text='مجوز بارگذاری معتبر نیست.')
+        for filename, content_type, data in uploads:
+            c.execute('''INSERT INTO booking_files(request_id,filename,content_type,file_data,uploaded_at)
+                VALUES(?,?,?,?,?)''', (row['id'], filename, content_type, data, now))
+    return web.json_response({'ok': True, 'uploaded': len(uploads)})
+
+
+def require_sync_access(request: web.Request):
+    supplied = request.headers.get('Authorization', '')
+    expected = f'Bearer {SYNC_API_TOKEN}' if SYNC_API_TOKEN else ''
+    if not expected or not hmac.compare_digest(supplied, expected):
+        raise web.HTTPUnauthorized(text='مجوز همگام‌سازی معتبر نیست.')
+
+
+async def api_sync_export(request: web.Request):
+    require_sync_access(request)
+    with db() as c:
+        requests_rows = c.execute('SELECT * FROM requests ORDER BY id').fetchall()
+        appointment_rows = c.execute('SELECT * FROM appointments ORDER BY id').fetchall()
+        service_rows = c.execute('SELECT * FROM services ORDER BY service_key').fetchall()
+        file_rows = c.execute('SELECT id,request_id,filename,content_type,uploaded_at FROM booking_files ORDER BY id').fetchall()
+    return web.json_response({
+        'exported_at': datetime.now(TZ).isoformat(timespec='seconds'),
+        'requests': [dict(row) for row in requests_rows],
+        'appointments': [dict(row) for row in appointment_rows],
+        'services': [dict(row) for row in service_rows],
+        'files': [dict(row) for row in file_rows],
+    })
+
+
+async def api_sync_file(request: web.Request):
+    require_sync_access(request)
+    try:
+        file_id = int(request.match_info['fid'])
+    except ValueError:
+        raise web.HTTPBadRequest(text='شناسه فایل معتبر نیست.')
+    with db() as c:
+        row = c.execute('SELECT filename,content_type,file_data FROM booking_files WHERE id=?', (file_id,)).fetchone()
+    if not row:
+        raise web.HTTPNotFound(text='فایل پیدا نشد.')
+    return web.Response(
+        body=bytes(row['file_data']),
+        content_type=row['content_type'],
+        headers={'Content-Disposition': f'attachment; filename="{row["filename"]}"',
+                 'Cache-Control': 'no-store'},
+    )
 
 
 async def api_admins(request: web.Request):
@@ -1041,7 +1142,7 @@ async def main():
     await application.bot.set_webhook(url=f'{BASE_URL}/{WEBHOOK_PATH}', secret_token=WEBHOOK_SECRET,
                                       allowed_updates=Update.ALL_TYPES, drop_pending_updates=False)
 
-    app = web.Application(client_max_size=1024 * 1024)
+    app = web.Application(client_max_size=45 * 1024 * 1024)
     app['telegram'] = application
     app.router.add_get('/healthz', health)
     app.router.add_get('/readyz', health)
@@ -1051,6 +1152,9 @@ async def main():
     app.router.add_get('/api/public/services', api_public_services)
     app.router.add_get('/api/public/slots', api_public_slots)
     app.router.add_post('/api/public/bookings', api_public_booking)
+    app.router.add_post('/api/public/bookings/files', api_public_uploads)
+    app.router.add_get('/api/sync/export', api_sync_export)
+    app.router.add_get('/api/sync/files/{fid}', api_sync_file)
     app.router.add_get('/admin', admin_page)
     app.router.add_get('/api/admin/stats', api_stats)
     app.router.add_get('/api/admin/requests', api_requests)
