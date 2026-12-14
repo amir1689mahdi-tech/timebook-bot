@@ -44,11 +44,11 @@ OWNER_ID = int(OWNER_ID_RAW) if OWNER_ID_RAW.isdigit() else 0
 LEGACY_ADMIN_IDS = {int(x.strip()) for x in os.getenv('ADMIN_IDS', '').split(',') if x.strip().isdigit()}
 BASE_URL = (os.getenv('RENDER_EXTERNAL_URL', '') or os.getenv('PUBLIC_BASE_URL', '')).rstrip('/')
 CLINIC_NAME = os.getenv('CLINIC_NAME', 'مطب دندان‌پزشکی').strip()
-CLINIC_DOCTOR = os.getenv('CLINIC_DOCTOR', 'اطلاعات پزشک توسط مطب تکمیل می‌شود').strip()
-CLINIC_SPECIALTY = os.getenv('CLINIC_SPECIALTY', 'دندان‌پزشکی').strip()
-CLINIC_ADDRESS = os.getenv('CLINIC_ADDRESS', 'نشانی مطب هنوز ثبت نشده است').strip()
-CLINIC_PHONE = os.getenv('CLINIC_PHONE', 'شماره تماس مطب هنوز ثبت نشده است').strip()
-CLINIC_HOURS = os.getenv('CLINIC_HOURS', 'ساعات پذیرش هنوز ثبت نشده است').strip()
+CLINIC_DOCTOR = os.getenv('CLINIC_DOCTOR', '').strip()
+CLINIC_SPECIALTY = os.getenv('CLINIC_SPECIALTY', '').strip()
+CLINIC_ADDRESS = os.getenv('CLINIC_ADDRESS', '').strip()
+CLINIC_PHONE = os.getenv('CLINIC_PHONE', '').strip()
+CLINIC_HOURS = os.getenv('CLINIC_HOURS', '').strip()
 CLINIC_DESCRIPTION = os.getenv('CLINIC_DESCRIPTION', 'برای مراجعه به مطب، خدمت موردنظر و زمان مناسب را به‌صورت آنلاین انتخاب کنید.').strip()
 WEB_ADMIN_EMAIL = os.getenv('WEB_ADMIN_EMAIL', '').strip()
 WEB_ADMIN_PASSWORD = os.getenv('WEB_ADMIN_PASSWORD', '')
@@ -848,16 +848,23 @@ def render_clinic_template(filename: str) -> str:
     path = os.path.join(os.path.dirname(__file__), filename)
     with open(path, 'r', encoding='utf-8') as file:
         content = file.read()
-    phone_tel = re.sub(r'[^0-9+]', '', CLINIC_PHONE)
+    config = clinic_settings_map()
+    clinic_name = config.get('clinic_name', CLINIC_NAME)
+    doctor = config.get('doctor', CLINIC_DOCTOR)
+    specialty = config.get('specialty', CLINIC_SPECIALTY)
+    address = config.get('address', CLINIC_ADDRESS)
+    phone = config.get('phone', CLINIC_PHONE)
+    description = config.get('description', CLINIC_DESCRIPTION)
+    phone_tel = re.sub(r'[^0-9+]', '', phone)
     values = {
-        '{{CLINIC_NAME}}': html_escape(CLINIC_NAME),
-        '{{CLINIC_DOCTOR}}': html_escape(CLINIC_DOCTOR),
-        '{{CLINIC_SPECIALTY}}': html_escape(CLINIC_SPECIALTY),
-        '{{CLINIC_ADDRESS}}': html_escape(CLINIC_ADDRESS),
-        '{{CLINIC_PHONE}}': html_escape(CLINIC_PHONE),
+        '{{CLINIC_NAME}}': html_escape(clinic_name),
+        '{{CLINIC_DOCTOR}}': html_escape(doctor),
+        '{{CLINIC_SPECIALTY}}': html_escape(specialty),
+        '{{CLINIC_ADDRESS}}': html_escape(address),
+        '{{CLINIC_PHONE}}': html_escape(phone),
         '{{CLINIC_PHONE_TEL}}': html_escape(phone_tel),
         '{{CLINIC_HOURS}}': html_escape(CLINIC_HOURS),
-        '{{CLINIC_DESCRIPTION}}': html_escape(CLINIC_DESCRIPTION),
+        '{{CLINIC_DESCRIPTION}}': html_escape(description),
         '{{SITE_URL}}': html_escape(BASE_URL or ''),
         '{{YEAR}}': str(datetime.now(TZ).year),
     }
@@ -868,7 +875,7 @@ def render_clinic_template(filename: str) -> str:
 
 async def home_page(request: web.Request):
     return web.Response(text=render_clinic_template('index.html'), content_type='text/html',
-                        headers={'Cache-Control': 'no-cache'} )
+                        headers={'Cache-Control': 'public, max-age=60'} )
 
 
 async def robots_page(request: web.Request):
@@ -893,7 +900,7 @@ async def api_public_services(request: web.Request):
         rows = c.execute(
             'SELECT service_key,title,duration_min FROM services WHERE enabled=1 ORDER BY title'
         ).fetchall()
-    return web.json_response({'items': [dict(r) for r in rows]})
+    return web.json_response({'items': [dict(r) for r in rows]}, headers={'Cache-Control': 'public, max-age=60'})
 
 
 async def api_public_slots(request: web.Request):
@@ -914,11 +921,21 @@ async def api_public_slots(request: web.Request):
     opened, start_time, end_time = hours_for_date(normalized_date)
     if not opened:
         return web.json_response({'items': [], 'message': 'مطب در این روز تعطیل است.'})
+    duration = int(service['duration_min'])
+    open_min, close_min = time_to_minute(start_time), time_to_minute(end_time)
+    with db() as c:
+        booked = c.execute("SELECT start_minute,end_minute FROM appointments WHERE jalali_date=? AND status='confirmed'", (normalized_date,)).fetchall()
+    busy = [(int(x['start_minute']), int(x['end_minute'])) for x in booked]
+    now_min = datetime.now(TZ).hour * 60 + datetime.now(TZ).minute if jd == jalali_today() else -1
     slots = []
-    for start in range(time_to_minute(start_time), time_to_minute(end_time) - int(service['duration_min']) + 1, 15):
-        if not validate_business_hours(normalized_date, start, int(service['duration_min'])) and is_slot_free(normalized_date, start, int(service['duration_min'])):
-            slots.append(minute_to_time(start))
-    return web.json_response({'items': slots})
+    for start in range(open_min, close_min - duration + 1, 15):
+        end = start + duration
+        if jd == jalali_today() and start <= now_min:
+            continue
+        if any(not (busy_end <= start or busy_start >= end) for busy_start, busy_end in busy):
+            continue
+        slots.append(minute_to_time(start))
+    return web.json_response({'items': slots}, headers={'Cache-Control': 'no-store'})
 
 
 async def api_public_booking(request: web.Request):
