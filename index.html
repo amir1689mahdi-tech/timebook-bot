@@ -20,6 +20,14 @@ header{height:82px;display:flex;align-items:center;justify-content:space-between
 footer{border-top:1px solid var(--line);padding:25px 0 34px;margin-top:54px;display:flex;justify-content:space-between;gap:15px;color:var(--muted);font-size:11px}
 @media(max-width:780px){.hero{grid-template-columns:1fr;gap:28px;padding:55px 0}.doctor-card{max-width:520px}.services,.info-grid{grid-template-columns:1fr 1fr}.nav{gap:12px}.nav .hide{display:none}}
 @media(max-width:520px){header{height:70px}.brand{font-size:15px}.mark{width:36px;height:36px}.nav{gap:8px;font-size:11px}.nav .manager{padding:7px 8px}.nav .btn{padding:9px 11px;font-size:11px}.hero{padding:42px 0}.lead{font-size:13px}.services,.info-grid{grid-template-columns:1fr}.section{padding:40px 0}.book-strip{padding:23px;align-items:flex-start;flex-direction:column}.book-strip h2{font-size:19px}footer{flex-direction:column}}
+
+.ai-chat-launch{position:fixed;z-index:50;right:22px;bottom:20px;border:0;border-radius:999px;background:var(--green);color:#fff;padding:13px 18px;font:inherit;font-size:13px;font-weight:700;box-shadow:0 8px 28px #20312d35;cursor:pointer}
+.ai-chat{position:fixed;z-index:51;right:18px;bottom:78px;width:min(370px,calc(100vw - 28px));height:min(520px,calc(100dvh - 110px));background:#fff;border:1px solid var(--line);border-radius:18px;box-shadow:0 18px 60px #20312d35;display:flex;flex-direction:column;overflow:hidden}
+.ai-chat[hidden]{display:none}.ai-chat-head{background:var(--green);color:#fff;padding:13px 15px;display:flex;justify-content:space-between;align-items:center;font-weight:700}.ai-chat-head button{border:0;background:transparent;color:#fff;font-size:22px;cursor:pointer}.ai-chat-note{padding:8px 12px;background:#f4f7f4;color:#687873;font-size:10px;line-height:1.8;border-bottom:1px solid var(--line)}
+.ai-chat-messages{flex:1;overflow:auto;padding:12px;display:flex;flex-direction:column;gap:9px}.ai-chat-msg{max-width:90%;padding:9px 11px;border-radius:12px;font-size:12px;line-height:1.9;white-space:pre-wrap;overflow-wrap:anywhere}.ai-chat-msg.bot{align-self:flex-start;background:#f0f4f1}.ai-chat-msg.user{align-self:flex-end;background:var(--green2);color:var(--ink)}
+.ai-chat-form{display:flex;gap:7px;padding:10px;border-top:1px solid var(--line)}.ai-chat-form input{min-width:0;flex:1;border:1px solid var(--line);border-radius:10px;padding:10px;font:inherit;font-size:12px}.ai-chat-form button{border:0;border-radius:10px;background:var(--green);color:#fff;padding:0 14px;font:inherit;cursor:pointer}.ai-chat-form button:disabled{opacity:.5}
+@media(max-width:520px){.ai-chat-launch{right:14px;bottom:14px}.ai-chat{right:10px;bottom:70px;width:calc(100vw - 20px)}}
+
 </style>
 </head>
 <body>
@@ -60,5 +68,36 @@ footer{border-top:1px solid var(--line);padding:25px 0 34px;margin-top:54px;disp
 <script>
 (async()=>{const box=document.getElementById('serviceList');try{const clinic=await fetch('/api/public/clinic').then(r=>r.json());const s=clinic.settings||{};const put=(id,key)=>{const el=document.getElementById(id);if(el)el.textContent=s[key]||'';};put('clinicDoctor','doctor');put('clinicSpecialty','specialty');put('clinicAddress','address');put('clinicPhone','phone');if(!s.doctor&&!s.specialty)document.querySelector('.doctor-card').hidden=true;if(!s.address)document.getElementById('addressCard').hidden=true;if(!s.phone)document.getElementById('phoneCard').hidden=true;const days=['دوشنبه','سه‌شنبه','چهارشنبه','پنجشنبه','جمعه','شنبه','یکشنبه'];const hours=(clinic.weekly_hours||[]).map(x=>days[x.weekday]+': '+(x.is_open?x.start_time+' تا '+x.end_time:'تعطیل')).join('، ');document.getElementById('clinicHours').textContent=hours;if(!hours)document.getElementById('hoursCard').hidden=true;}catch{}try{const r=await fetch('/api/public/services');if(!r.ok)throw new Error();const d=await r.json();if(!d.items.length){box.innerHTML='<article class="service"><div class="symbol">＋</div><h3>خدمات مطب</h3><p>برای دریافت اطلاعات خدمات با مطب تماس بگیرید.</p></article>';return;}box.innerHTML=d.items.map((s,i)=>'<article class="service"><div class="symbol">'+['✚','◷','＋'][i%3]+'</div><h3>'+String(s.title).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))+'</h3><p>مدت تقریبی نوبت: '+Number(s.duration_min)+' دقیقه</p></article>').join('');}catch{box.innerHTML='<article class="service"><div class="symbol">＋</div><h3>خدمات مطب</h3><p>فهرست خدمات در دسترس نیست.</p></article>';}})();
 </script>
+
+<button class="ai-chat-launch" id="aiChatLaunch" type="button">پرسش از دستیار</button>
+<section class="ai-chat" id="aiChat" aria-label="دستیار هوشمند مطب" hidden>
+ <div class="ai-chat-head"><span>دستیار هوشمند مطب</span><button id="aiChatClose" type="button" aria-label="بستن">×</button></div>
+ <div class="ai-chat-note">این دستیار فقط اطلاعات ثبت‌شده مطب را توضیح می‌دهد و توصیه پزشکی نمی‌کند. اطلاعات شخصی یا جزئیات پزشکی ارسال نکنید.</div>
+ <div class="ai-chat-messages" id="aiChatMessages" aria-live="polite"><div class="ai-chat-msg bot">سلام. درباره خدمات، ساعات کاری، نشانی یا قوانین مطب سؤال کنید.</div></div>
+ <form class="ai-chat-form" id="aiChatForm"><input id="aiChatInput" maxlength="1000" autocomplete="off" placeholder="پیام خود را بنویسید…" required><button id="aiChatSend" type="submit">ارسال</button></form>
+</section>
+<script>
+(()=>{
+ const panel=document.getElementById('aiChat'),messages=document.getElementById('aiChatMessages'),input=document.getElementById('aiChatInput'),send=document.getElementById('aiChatSend');
+ const history=[];
+ const add=(role,text)=>{const el=document.createElement('div');el.className='ai-chat-msg '+(role==='user'?'user':'bot');el.textContent=text;messages.appendChild(el);messages.scrollTop=messages.scrollHeight;};
+ document.getElementById('aiChatLaunch').addEventListener('click',()=>{panel.hidden=false;input.focus();});
+ document.getElementById('aiChatClose').addEventListener('click',()=>{panel.hidden=true;});
+ document.getElementById('aiChatForm').addEventListener('submit',async e=>{
+  e.preventDefault();const message=input.value.trim();if(!message||send.disabled)return;
+  add('user',message);input.value='';send.disabled=true;send.textContent='…';
+  try{
+   const response=await fetch('/api/public/ai-chat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({message,history:history.slice(-6)})});
+   const data=await response.json().catch(()=>({}));
+   if(!response.ok)throw new Error(data.message||data.error||'پاسخ‌گویی در دسترس نیست. لطفاً با مطب تماس بگیرید.');
+   const answer=String(data.answer||'پاسخی دریافت نشد.');add('assistant',answer);
+   history.push({role:'user',content:message},{role:'assistant',content:answer});
+   if(history.length>8)history.splice(0,history.length-8);
+  }catch(err){add('assistant',err.message||'خطا در ارتباط.');}
+  finally{send.disabled=false;send.textContent='ارسال';input.focus();}
+ });
+})();
+</script>
+
 </body>
 </html>

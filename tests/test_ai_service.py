@@ -1,0 +1,23 @@
+import unittest
+
+from ai_service import _select_knowledge
+
+
+class KnowledgeRetrievalTests(unittest.TestCase):
+    def test_selects_entries_related_to_question(self):
+        entries = [
+            {"title": "ساعات کاری", "category": "پذیرش", "content": "مطب شنبه تا چهارشنبه باز است."},
+            {"title": "هزینه خدمات", "category": "مالی", "content": "هزینه جرم‌گیری را از پذیرش بپرسید."},
+            {"title": "نشانی", "category": "تماس", "content": "نشانی مطب در خیابان اصلی است."},
+        ]
+        selected = _select_knowledge("هزینه جرم‌گیری چقدر است؟", entries)
+        self.assertEqual(selected[0]["title"], "هزینه خدمات")
+
+    def test_falls_back_to_small_subset_when_no_terms_match(self):
+        entries = [{"title": f"عنوان {i}", "category": "عمومی", "content": "متن"} for i in range(12)]
+        selected = _select_knowledge("xyzabc", entries, limit=5)
+        self.assertEqual(len(selected), 4)
+
+
+if __name__ == "__main__":
+    unittest.main()
