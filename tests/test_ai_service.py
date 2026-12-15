@@ -13,6 +13,14 @@ class KnowledgeRetrievalTests(unittest.TestCase):
         selected = _select_knowledge("هزینه جرم‌گیری چقدر است؟", entries)
         self.assertEqual(selected[0]["title"], "هزینه خدمات")
 
+    def test_persian_word_matching_is_case_insensitive(self):
+        entries = [
+            {"title": "ساعات کاری", "category": "پذیرش", "content": "شنبه تا چهارشنبه"},
+            {"title": "نشانی", "category": "تماس", "content": "خیابان اصلی"},
+        ]
+        selected = _select_knowledge("ساعات کاری مطب", entries)
+        self.assertEqual(selected[0]["title"], "ساعات کاری")
+
     def test_falls_back_to_small_subset_when_no_terms_match(self):
         entries = [{"title": f"عنوان {i}", "category": "عمومی", "content": "متن"} for i in range(12)]
         selected = _select_knowledge("xyzabc", entries, limit=5)
