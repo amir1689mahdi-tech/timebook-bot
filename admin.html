@@ -16,6 +16,19 @@
 </section>
 
 <section class="panel"><div class="section-title">اطلاعات مطب</div><div class="settings-grid" id="clinicFields"></div><button class="btn" id="saveClinic" type="button">ذخیره اطلاعات مطب</button></section>
+<section class="panel" id="knowledgePanel">
+ <div class="section-title">دانش و آموزش هوش مصنوعی</div>
+ <div class="note">اطلاعاتی را وارد کن که دستیار برای پاسخ به مراجعه‌کنندگان باید بداند. فقط اطلاعات تأییدشده مطب را بنویس. این بخش برای قوانین، خدمات، هزینه‌های اعلام‌شده، مدارک لازم و پرسش‌های رایج است؛ نه تشخیص یا توصیه پزشکی.</div>
+ <input id="knowledgeId" type="hidden">
+ <div class="settings-grid" style="margin-top:12px">
+  <div><label for="knowledgeTitle">عنوان</label><input id="knowledgeTitle" maxlength="120" placeholder="مثلاً شرایط نوبت‌دهی"></div>
+  <div><label for="knowledgeCategory">دسته‌بندی</label><input id="knowledgeCategory" maxlength="50" value="عمومی" placeholder="مثلاً خدمات، قوانین، هزینه‌ها"></div>
+  <div style="grid-column:1/-1"><label for="knowledgeContent">متن اطلاعات</label><textarea id="knowledgeContent" maxlength="6000" style="min-height:140px" placeholder="اطلاعات دقیق و قابل استناد را اینجا بنویس..."></textarea></div>
+  <div><label><input id="knowledgeEnabled" type="checkbox" checked> استفاده از این اطلاعات در پاسخ‌ها فعال باشد</label></div>
+ </div>
+ <div class="actions"><button class="btn" id="saveKnowledge" type="button">ذخیره اطلاعات</button><button class="btn" id="clearKnowledge" type="button" style="background:#52647b">پاک‌کردن فرم</button></div>
+ <div id="knowledgeList" class="list" style="margin-top:14px"><div class="empty">در حال دریافت اطلاعات…</div></div>
+</section>
 <section class="panel"><div class="section-title">افزودن خدمت</div><div class="filters"><input id="newServiceTitle" maxlength="100" placeholder="نام خدمت"><input id="newServiceDuration" type="number" min="5" max="240" step="5" value="30" placeholder="مدت به دقیقه"><button class="btn" id="addService" type="button">افزودن</button></div></section>
 <section class="panel"><div class="section-title">ساعات کاری هفتگی</div><div id="weeklyHours" class="list"></div><button class="btn" id="saveHours" type="button">ذخیره ساعات کاری</button><div class="note">روزهای تعطیل را خاموش کن. ساعت‌ها برای روزهای باز استفاده می‌شوند.</div></section>
 <section class="panel"><div class="section-title">تعطیلی و بازگشایی استثنایی</div><div class="filters"><input id="exceptionDate" placeholder="تاریخ شمسی، مثل ۱۴۰۵/۱۰/۰۵"><select id="exceptionOpen"><option value="0">تعطیل در این تاریخ</option><option value="1">مطب باز است</option></select><input id="exceptionStart" value="09:00" placeholder="شروع"><input id="exceptionEnd" value="17:00" placeholder="پایان"><input id="exceptionNote" maxlength="200" placeholder="توضیح اختیاری"><button class="btn" id="saveException" type="button">ثبت استثنا</button></div><div id="exceptions" class="list" style="margin-top:12px"></div></section>
@@ -30,11 +43,43 @@
  const labels={new:'جدید',reviewing:'در حال بررسی',done:'انجام‌شده',cancelled:'لغوشده'};
  async function api(url,options={}){const method=(options.method||'GET').toUpperCase();const headers={...(options.headers||{})};if(!['GET','HEAD','OPTIONS'].includes(method))headers['X-CSRF-Token']=csrfToken;const r=await fetch(url,{credentials:'same-origin',...options,headers});if(!r.ok){const msg=await r.text();throw new Error(msg||'خطا در دریافت اطلاعات.');}return r.json();}
  function showLogin(message=''){ $('dashboard').hidden=true;$('loginPanel').hidden=false;$('loginError').textContent=message;$('loginPassword').value='';}
- async function checkSession(){try{const r=await fetch('/api/web/me',{credentials:'same-origin',cache:'no-store'});if(!r.ok)throw new Error();const d=await r.json();csrfToken=d.csrf;$('loginPanel').hidden=true;$('dashboard').hidden=false;loadStats().catch(()=>{});loadServices();loadClinic().catch(e=>alert(e.message));loadAppointments();loadRequests();}catch{showLogin('برای ورود، ایمیل و رمز عبور معتبر وارد کنید.');}}
+ async function checkSession(){try{const r=await fetch('/api/web/me',{credentials:'same-origin',cache:'no-store'});if(!r.ok)throw new Error();const d=await r.json();csrfToken=d.csrf;$('loginPanel').hidden=true;$('dashboard').hidden=false;loadStats().catch(()=>{});loadServices();loadClinic().catch(e=>alert(e.message));loadKnowledge();loadAppointments();loadRequests();}catch{showLogin('برای ورود، ایمیل و رمز عبور معتبر وارد کنید.');}}
  $('loginForm').addEventListener('submit',async e=>{e.preventDefault();const b=$('loginButton');b.disabled=true;b.textContent='در حال ورود…';$('loginError').textContent='';try{const r=await fetch('/api/web/login',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify({email:$('loginEmail').value.trim(),password:$('loginPassword').value})});if(!r.ok)throw new Error(await r.text()||'ورود انجام نشد.');await checkSession();}catch(err){showLogin(err.message);}finally{b.disabled=false;b.textContent='ورود به پنل';}});
  $('logoutButton').addEventListener('click',async()=>{try{await api('/api/web/logout',{method:'POST'});}catch{}csrfToken='';showLogin('از حساب خارج شدید.');});
 
  function esc(v){return String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
+
+ function clearKnowledgeForm(){ $('knowledgeId').value='';$('knowledgeTitle').value='';$('knowledgeCategory').value='عمومی';$('knowledgeContent').value='';$('knowledgeEnabled').checked=true;$('saveKnowledge').textContent='ذخیره اطلاعات';}
+ async function loadKnowledge(){
+  const box=$('knowledgeList');box.innerHTML='<div class="empty">در حال دریافت…</div>';
+  try{
+   const d=await api('/api/admin/knowledge');
+   if(!d.items.length){box.innerHTML='<div class="empty">هنوز اطلاعاتی ثبت نشده است.</div>';return;}
+   box.innerHTML=d.items.map(x=>'<article class="item" data-knowledge-card="'+esc(x.id)+'"><div class="itemhead"><span class="code">'+esc(x.title)+'</span><span class="pill">'+(x.enabled?'فعال':'غیرفعال')+'</span></div><div class="meta">'+esc(x.category)+' · آخرین ویرایش: '+esc(x.updated_at)+'</div><div class="desc">'+esc(x.content)+'</div><div class="actions"><button class="btn edit-knowledge" type="button" data-id="'+esc(x.id)+'">ویرایش</button><button class="btn danger delete-knowledge" type="button" data-id="'+esc(x.id)+'">حذف</button></div></article>').join('');
+  }catch(e){box.innerHTML='<div class="error">'+esc(e.message)+'</div>';}
+ }
+ $('saveKnowledge').addEventListener('click',async()=>{
+  const body={id:$('knowledgeId').value||undefined,title:$('knowledgeTitle').value.trim(),category:$('knowledgeCategory').value.trim(),content:$('knowledgeContent').value.trim(),enabled:$('knowledgeEnabled').checked};
+  if(!body.title||!body.category||!body.content){alert('عنوان، دسته‌بندی و متن اطلاعات را کامل کن.');return;}
+  const b=$('saveKnowledge');b.disabled=true;
+  try{await api('/api/admin/knowledge',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});clearKnowledgeForm();await loadKnowledge();alert('اطلاعات ذخیره شد.');}
+  catch(e){alert(e.message);}finally{b.disabled=false;}
+ });
+ $('clearKnowledge').addEventListener('click',clearKnowledgeForm);
+ $('knowledgeList').addEventListener('click',async e=>{
+  const edit=e.target.closest('.edit-knowledge'),del=e.target.closest('.delete-knowledge');
+  if(edit){
+   try{const d=await api('/api/admin/knowledge');const x=d.items.find(v=>v.id===edit.dataset.id);if(!x)return;
+    $('knowledgeId').value=x.id;$('knowledgeTitle').value=x.title;$('knowledgeCategory').value=x.category;$('knowledgeContent').value=x.content;$('knowledgeEnabled').checked=!!x.enabled;$('saveKnowledge').textContent='ذخیره تغییرات';$('knowledgeTitle').focus();
+   }catch(err){alert(err.message);}
+  }
+  if(del){
+   if(!confirm('این اطلاعات از دانش دستیار حذف شود؟'))return;
+   try{await api('/api/admin/knowledge/'+encodeURIComponent(del.dataset.id),{method:'DELETE'});if($('knowledgeId').value===del.dataset.id)clearKnowledgeForm();await loadKnowledge();}
+   catch(err){alert(err.message);}
+  }
+ });
+
  async function loadStats(){const s=await api('/api/admin/stats');$('total').textContent=s.total;$('new').textContent=s.counts.new;$('reviewing').textContent=s.counts.reviewing;$('appointmentsCount').textContent=s.appointments;$('todayAppointments').textContent=s.today_appointments;}
  const weekdays=['شنبه','یکشنبه','دوشنبه','سه‌شنبه','چهارشنبه','پنجشنبه','جمعه'];
  const clinicKeys=[['clinic_name','نام مطب'],['doctor','نام پزشک'],['specialty','تخصص'],['address','نشانی'],['phone','شماره تماس'],['description','توضیحات']];

@@ -27,6 +27,7 @@ from telegram import (
     InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo,
 )
 from auth import validate_init_data as validate_telegram_init_data
+from ai_service import AI_ENABLED, AIUnavailable, generate_ai_reply
 from telegram.ext import (
     Application, CommandHandler, MessageHandler, CallbackQueryHandler,
     ConversationHandler, ContextTypes, filters,
@@ -207,6 +208,12 @@ def init_postgres_db() -> None:
         )""")
         c.execute("CREATE TABLE IF NOT EXISTS app_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
         c.execute("CREATE TABLE IF NOT EXISTS clinic_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        c.execute("""CREATE TABLE IF NOT EXISTS knowledge_entries (
+            id TEXT PRIMARY KEY, title TEXT NOT NULL, category TEXT NOT NULL,
+            content TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1,
+            created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+        )""")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_knowledge_enabled ON knowledge_entries(enabled, category)")
         c.execute("CREATE TABLE IF NOT EXISTS weekly_hours (weekday INTEGER PRIMARY KEY CHECK(weekday BETWEEN 0 AND 6), is_open INTEGER NOT NULL DEFAULT 0, start_time TEXT NOT NULL DEFAULT '09:00', end_time TEXT NOT NULL DEFAULT '17:00')")
         c.execute("CREATE TABLE IF NOT EXISTS hour_exceptions (jalali_date TEXT PRIMARY KEY, is_open INTEGER NOT NULL, start_time TEXT, end_time TEXT, note TEXT NOT NULL DEFAULT '')")
         c.execute("""CREATE TABLE IF NOT EXISTS services (
@@ -298,6 +305,12 @@ def init_db() -> None:
         )''')
         c.execute('CREATE TABLE IF NOT EXISTS app_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
         c.execute('CREATE TABLE IF NOT EXISTS clinic_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
+        c.execute("""CREATE TABLE IF NOT EXISTS knowledge_entries (
+            id TEXT PRIMARY KEY, title TEXT NOT NULL, category TEXT NOT NULL,
+            content TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1,
+            created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+        )""")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_knowledge_enabled ON knowledge_entries(enabled, category)")
         c.execute('CREATE TABLE IF NOT EXISTS weekly_hours (weekday INTEGER PRIMARY KEY CHECK(weekday BETWEEN 0 AND 6), is_open INTEGER NOT NULL DEFAULT 0, start_time TEXT NOT NULL DEFAULT \'09:00\', end_time TEXT NOT NULL DEFAULT \'17:00\')')
         c.execute('CREATE TABLE IF NOT EXISTS hour_exceptions (jalali_date TEXT PRIMARY KEY, is_open INTEGER NOT NULL, start_time TEXT, end_time TEXT, note TEXT NOT NULL DEFAULT \'\')')
         c.execute('''CREATE TABLE IF NOT EXISTS services (
@@ -909,6 +922,77 @@ async def api_public_services(request: web.Request):
     return web.json_response({'items': [dict(r) for r in rows]}, headers={'Cache-Control': 'public, max-age=60'})
 
 
+
+def ai_lookup_available_slots(service_key: str, raw_date: str) -> dict[str, Any]:
+    raw_date = normalize_digits(str(raw_date or '').strip())
+    service_key = str(service_key or '').strip()
+    if not re.fullmatch(r'14\d{2}/\d{2}/\d{2}', raw_date):
+        return {'ok': False, 'message': 'تاریخ شمسی معتبر نیست.'}
+    try:
+        jd = jdatetime.date(*map(int, raw_date.split('/')))
+    except ValueError:
+        return {'ok': False, 'message': 'تاریخ شمسی معتبر نیست.'}
+    normalized_date = f'{jd.year:04d}/{jd.month:02d}/{jd.day:02d}'
+    if jd < jalali_today():
+        return {'ok': True, 'service': '', 'date': normalized_date, 'available_times': [], 'message': 'تاریخ انتخابی گذشته است.'}
+
+    with db() as c:
+        service = c.execute(
+            'SELECT title,duration_min FROM services WHERE service_key=? AND enabled=1',
+            (service_key,),
+        ).fetchone()
+        if not service:
+            return {'ok': False, 'message': 'خدمت انتخاب‌شده در فهرست خدمات فعال نیست.'}
+        exception = c.execute(
+            'SELECT is_open,start_time,end_time FROM hour_exceptions WHERE jalali_date=?',
+            (normalized_date,),
+        ).fetchone()
+        if exception:
+            opened = bool(exception['is_open'])
+            start_time = exception['start_time'] or ''
+            end_time = exception['end_time'] or ''
+        else:
+            weekly = c.execute(
+                'SELECT is_open,start_time,end_time FROM weekly_hours WHERE weekday=?',
+                (jd.weekday(),),
+            ).fetchone()
+            opened = bool(weekly and weekly['is_open'])
+            start_time = weekly['start_time'] if weekly else ''
+            end_time = weekly['end_time'] if weekly else ''
+        booked = c.execute(
+            "SELECT start_minute,end_minute FROM appointments WHERE jalali_date=? AND status='confirmed'",
+            (normalized_date,),
+        ).fetchall()
+
+    if not opened:
+        return {'ok': True, 'service': service['title'], 'date': normalized_date,
+                'available_times': [], 'message': 'مطب در این روز تعطیل است.'}
+    duration = int(service['duration_min'])
+    try:
+        open_min, close_min = time_to_minute(start_time), time_to_minute(end_time)
+    except ValueError:
+        return {'ok': False, 'message': 'ساعات کاری این روز معتبر نیست.'}
+    busy = [(int(x['start_minute']), int(x['end_minute'])) for x in booked]
+    now = datetime.now(TZ)
+    now_min = now.hour * 60 + now.minute if jd == jalali_today() else -1
+    slots = []
+    for slot_start in range(open_min, close_min - duration + 1, 15):
+        slot_end = slot_start + duration
+        if jd == jalali_today() and slot_start <= now_min:
+            continue
+        if any(not (busy_end <= slot_start or busy_start >= slot_end) for busy_start, busy_end in busy):
+            continue
+        slots.append(minute_to_time(slot_start))
+    return {
+        'ok': True,
+        'service': service['title'],
+        'date': normalized_date,
+        'available_times': slots[:12],
+        'total_available': len(slots),
+        'message': 'زمان‌های آزاد از سامانه نوبت‌دهی خوانده شده‌اند.' if slots else 'برای این تاریخ زمان آزادی وجود ندارد.',
+    }
+
+
 async def api_public_slots(request: web.Request):
     service_key = request.query.get('service', '').strip()
     raw_date = normalize_digits(request.query.get('date', '').strip())
@@ -1302,6 +1386,56 @@ async def api_clinic_settings(request: web.Request):
     return web.json_response({'settings': settings, 'weekly_hours': hours, 'exceptions': exceptions})
 
 
+
+async def api_public_ai_chat(request: web.Request):
+    if request.content_length and request.content_length > 16000:
+        raise web.HTTPRequestEntityTooLarge(max_size=16000, actual_size=request.content_length)
+    if not AI_ENABLED:
+        raise web.HTTPServiceUnavailable(text='دستیار هوشمند هنوز پیکربندی نشده است.')
+    ip = request.remote or 'unknown'
+    now = time.time()
+    attempts = [stamp for stamp in request.app['public_ai_attempts'].get(ip, []) if now - stamp < 600]
+    if len(attempts) >= 12:
+        raise web.HTTPTooManyRequests(text='تعداد پیام‌ها زیاد است. چند دقیقه بعد دوباره تلاش کنید.')
+    attempts.append(now)
+    request.app['public_ai_attempts'][ip] = attempts
+    try:
+        body = await request.json()
+    except Exception:
+        raise web.HTTPBadRequest(text='پیام معتبر نیست.')
+    message = str(body.get('message') or '').strip()
+    if not message or len(message) > 1000:
+        raise web.HTTPBadRequest(text='پیام باید بین ۱ تا ۱۰۰۰ نویسه باشد.')
+    raw_history = body.get('history', [])
+    history = []
+    if isinstance(raw_history, list):
+        for item in raw_history[-6:]:
+            if not isinstance(item, dict) or item.get('role') not in ('user', 'assistant'):
+                continue
+            content = str(item.get('content') or '').strip()
+            if content and len(content) <= 1000:
+                history.append({'role': item['role'], 'content': content})
+    with db() as c:
+        clinic = {r['key']: r['value'] for r in c.execute('SELECT key,value FROM clinic_settings').fetchall()}
+        knowledge = [dict(r) for r in c.execute(
+            'SELECT title,category,content FROM knowledge_entries WHERE enabled=1 ORDER BY category,title'
+        ).fetchall()]
+        services = [dict(r) for r in c.execute(
+            'SELECT service_key,title,duration_min FROM services WHERE enabled=1 ORDER BY title'
+        ).fetchall()]
+        hours = [dict(r) for r in c.execute(
+            'SELECT weekday,is_open,start_time,end_time FROM weekly_hours ORDER BY weekday'
+        ).fetchall()]
+    try:
+        answer = await generate_ai_reply(message, history, clinic, knowledge, services, hours, ai_lookup_available_slots)
+    except AIUnavailable:
+        raise web.HTTPServiceUnavailable(text='سرویس پاسخ‌گویی موقتاً در دسترس نیست.')
+    except Exception:
+        log.exception('AI chat request failed')
+        raise web.HTTPBadGateway(text='در دریافت پاسخ خطایی رخ داد. با مطب تماس بگیرید.')
+    return web.json_response({'answer': answer}, headers={'Cache-Control': 'no-store'})
+
+
 async def api_public_clinic(request: web.Request):
     with db() as c:
         settings = {r['key']: r['value'] for r in c.execute('SELECT key,value FROM clinic_settings').fetchall()}
@@ -1326,6 +1460,122 @@ async def api_update_clinic_settings(request: web.Request):
                 c.execute('INSERT INTO clinic_settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value', (key, value))
         c.execute('INSERT INTO app_meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value', ('clinic_settings_updated_at', now))
     return web.json_response({'ok': True})
+
+
+
+async def api_admin_knowledge(request: web.Request):
+    await require_admin(request)
+    if request.method == 'GET':
+        with db() as c:
+            rows = c.execute(
+                'SELECT id,title,category,content,enabled,updated_at FROM knowledge_entries ORDER BY updated_at DESC'
+            ).fetchall()
+        return web.json_response({'items': [dict(r) for r in rows]})
+    try:
+        body = await request.json()
+        title = str(body.get('title') or '').strip()
+        category = str(body.get('category') or 'عمومی').strip()
+        content = str(body.get('content') or '').strip()
+        enabled = 1 if body.get('enabled', True) else 0
+        entry_id = str(body.get('id') or '').strip()
+    except Exception:
+        raise web.HTTPBadRequest(text='اطلاعات دانش معتبر نیست.')
+    if not title or len(title) > 120 or not category or len(category) > 50 or not content or len(content) > 6000:
+        raise web.HTTPBadRequest(text='عنوان، دسته یا متن دانش معتبر نیست.')
+    now = datetime.now(TZ).isoformat(timespec='seconds')
+    with transaction(immediate=True) as c:
+        if entry_id:
+            existing = c.execute('SELECT id FROM knowledge_entries WHERE id=?', (entry_id,)).fetchone()
+            if not existing:
+                raise web.HTTPNotFound(text='مورد دانش پیدا نشد.')
+            c.execute(
+                'UPDATE knowledge_entries SET title=?,category=?,content=?,enabled=?,updated_at=? WHERE id=?',
+                (title, category, content, enabled, now, entry_id)
+            )
+        else:
+            entry_id = secrets.token_hex(12)
+            c.execute(
+                'INSERT INTO knowledge_entries(id,title,category,content,enabled,created_at,updated_at) VALUES(?,?,?,?,?,?,?)',
+                (entry_id, title, category, content, enabled, now, now)
+            )
+    return web.json_response({'ok': True, 'id': entry_id})
+
+
+async def api_delete_knowledge(request: web.Request):
+    await require_admin(request)
+    entry_id = request.match_info['kid']
+    with transaction(immediate=True) as c:
+        cur = c.execute('DELETE FROM knowledge_entries WHERE id=?', (entry_id,))
+        if cur.rowcount == 0:
+            raise web.HTTPNotFound(text='مورد دانش پیدا نشد.')
+    return web.json_response({'ok': True})
+
+
+async def ai_consent_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if not query:
+        return
+    await query.answer()
+    if query.data == 'ai_consent_yes':
+        context.user_data['ai_privacy_consent'] = True
+        await query.edit_message_text(
+            'موافقت شما ثبت شد. برای حفظ حریم خصوصی، اطلاعات شخصی یا جزئیات پزشکی نفرستید. حالا پرسش عمومی خود را دوباره ارسال کنید.'
+        )
+    else:
+        context.user_data['ai_privacy_consent'] = False
+        context.user_data.pop('ai_history', None)
+        await query.edit_message_text('درخواست شما ثبت شد. پیام‌ها برای دستیار هوشمند ارسال نمی‌شوند.')
+
+
+async def ai_faq_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.effective_message or not update.effective_user or not update.effective_message.text:
+        return
+    if not AI_ENABLED:
+        await update.effective_message.reply_text('دستیار هوشمند هنوز فعال نشده است. برای راهنمایی با مطب تماس بگیرید.')
+        return
+    if context.user_data.get('ai_privacy_consent') is not True:
+        keyboard = InlineKeyboardMarkup([[
+            InlineKeyboardButton('موافقم', callback_data='ai_consent_yes'),
+            InlineKeyboardButton('موافق نیستم', callback_data='ai_consent_no'),
+        ]])
+        await update.effective_message.reply_text(
+            'برای پاسخ‌گویی، متن پیام شما در سرور TimeBook پردازش می‌شود و به سرویس هوش مصنوعی خارجی ارسال نمی‌شود. '
+            'لطفاً اطلاعات شخصی، شماره تماس یا جزئیات پزشکی ارسال نکنید. آیا موافقید؟',
+            reply_markup=keyboard
+        )
+        return
+    message = update.effective_message.text.strip()
+    if not message or len(message) > 1000:
+        await update.effective_message.reply_text('لطفاً پیام کوتاه‌تری بفرستید.')
+        return
+    now = time.time()
+    attempts = [stamp for stamp in context.user_data.get('ai_attempts', []) if now - stamp < 600]
+    if len(attempts) >= 12:
+        await update.effective_message.reply_text('تعداد پیام‌ها زیاد است. چند دقیقه بعد دوباره تلاش کنید.')
+        return
+    attempts.append(now)
+    context.user_data['ai_attempts'] = attempts
+    history = context.user_data.get('ai_history', [])
+    with db() as c:
+        clinic = {r['key']: r['value'] for r in c.execute('SELECT key,value FROM clinic_settings').fetchall()}
+        knowledge = [dict(r) for r in c.execute(
+            'SELECT title,category,content FROM knowledge_entries WHERE enabled=1 ORDER BY category,title'
+        ).fetchall()]
+        services = [dict(r) for r in c.execute(
+            'SELECT service_key,title,duration_min FROM services WHERE enabled=1 ORDER BY title'
+        ).fetchall()]
+        hours = [dict(r) for r in c.execute(
+            'SELECT weekday,is_open,start_time,end_time FROM weekly_hours ORDER BY weekday'
+        ).fetchall()]
+    try:
+        answer = await generate_ai_reply(message, history, clinic, knowledge, services, hours, ai_lookup_available_slots)
+    except Exception:
+        log.exception('Telegram AI FAQ failed')
+        await update.effective_message.reply_text('در حال حاضر امکان پاسخ‌گویی وجود ندارد. لطفاً با مطب تماس بگیرید.')
+        return
+    history = (history + [{'role': 'user', 'content': message}, {'role': 'assistant', 'content': answer}])[-8:]
+    context.user_data['ai_history'] = history
+    await update.effective_message.reply_text(answer)
 
 
 async def api_update_weekly_hours(request: web.Request):
@@ -1491,10 +1741,12 @@ async def main():
             },
             fallbacks=[CommandHandler('cancel', cancel)], allow_reentry=True, per_chat=True, per_user=True)
         application.add_handler(CommandHandler(['myid', 'id'], myid), group=-1)
+        application.add_handler(CallbackQueryHandler(ai_consent_callback, pattern=r'^ai_consent_(yes|no)$'), group=-1)
         application.add_handler(CommandHandler('admin', admin), group=-1)
         application.add_handler(CommandHandler('requests', requests_cmd), group=-1)
         application.add_handler(CommandHandler('stats', stats_cmd), group=-1)
         application.add_handler(conversation, group=0)
+        application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, ai_faq_message), group=0)
         await application.initialize()
         try:
             await application.bot.set_my_commands([BotCommand('start', 'شروع ثبت درخواست و نوبت')])
@@ -1507,6 +1759,7 @@ async def main():
     app = web.Application(client_max_size=45 * 1024 * 1024)
     app['telegram'] = application
     app['public_booking_attempts'] = {}
+    app['public_ai_attempts'] = {}
     app['web_login_attempts'] = {}
     app.router.add_get('/', home_page)
     app.router.add_get('/robots.txt', robots_page)
@@ -1518,6 +1771,7 @@ async def main():
     app.router.add_get('/booking', booking_page)
     app.router.add_get('/api/public/services', api_public_services)
     app.router.add_get('/api/public/clinic', api_public_clinic)
+    app.router.add_post('/api/public/ai-chat', api_public_ai_chat)
     app.router.add_get('/api/public/slots', api_public_slots)
     app.router.add_post('/api/public/bookings', api_public_booking)
     app.router.add_post('/api/public/bookings/files', api_public_uploads)
@@ -1535,6 +1789,9 @@ async def main():
     app.router.add_get('/api/admin/services', api_services)
     app.router.add_post('/api/admin/services', api_create_service)
     app.router.add_delete('/api/admin/services/{key}', api_delete_service)
+    app.router.add_get('/api/admin/knowledge', api_admin_knowledge)
+    app.router.add_post('/api/admin/knowledge', api_admin_knowledge)
+    app.router.add_delete('/api/admin/knowledge/{kid}', api_delete_knowledge)
     app.router.add_get('/api/admin/clinic', api_clinic_settings)
     app.router.add_post('/api/admin/clinic', api_update_clinic_settings)
     app.router.add_post('/api/admin/weekly-hours', api_update_weekly_hours)
