@@ -1440,16 +1440,50 @@ async def api_delete_knowledge(request: web.Request):
     return web.json_response({'ok': True})
 
 
+async def ai_consent_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if not query:
+        return
+    await query.answer()
+    if query.data == 'ai_consent_yes':
+        context.user_data['ai_privacy_consent'] = True
+        await query.edit_message_text(
+            'موافقت شما ثبت شد. برای حفظ حریم خصوصی، اطلاعات شخصی یا جزئیات پزشکی نفرستید. حالا پرسش عمومی خود را دوباره ارسال کنید.'
+        )
+    else:
+        context.user_data['ai_privacy_consent'] = False
+        context.user_data.pop('ai_history', None)
+        await query.edit_message_text('درخواست شما ثبت شد. پیام‌ها برای دستیار هوشمند ارسال نمی‌شوند.')
+
+
 async def ai_faq_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.effective_message or not update.effective_user or not update.effective_message.text:
         return
     if not AI_ENABLED:
         await update.effective_message.reply_text('دستیار هوشمند هنوز فعال نشده است. برای راهنمایی با مطب تماس بگیرید.')
         return
+    if context.user_data.get('ai_privacy_consent') is not True:
+        keyboard = InlineKeyboardMarkup([[
+            InlineKeyboardButton('موافقم', callback_data='ai_consent_yes'),
+            InlineKeyboardButton('موافق نیستم', callback_data='ai_consent_no'),
+        ]])
+        await update.effective_message.reply_text(
+            'برای پاسخ‌گویی، متن پیام شما به سرویس هوش مصنوعی OpenAI ارسال می‌شود. '
+            'لطفاً اطلاعات شخصی، شماره تماس یا جزئیات پزشکی ارسال نکنید. آیا موافقید؟',
+            reply_markup=keyboard
+        )
+        return
     message = update.effective_message.text.strip()
     if not message or len(message) > 1000:
         await update.effective_message.reply_text('لطفاً پیام کوتاه‌تری بفرستید.')
         return
+    now = time.time()
+    attempts = [stamp for stamp in context.user_data.get('ai_attempts', []) if now - stamp < 600]
+    if len(attempts) >= 12:
+        await update.effective_message.reply_text('تعداد پیام‌ها زیاد است. چند دقیقه بعد دوباره تلاش کنید.')
+        return
+    attempts.append(now)
+    context.user_data['ai_attempts'] = attempts
     history = context.user_data.get('ai_history', [])
     with db() as c:
         clinic = {r['key']: r['value'] for r in c.execute('SELECT key,value FROM clinic_settings').fetchall()}
@@ -1636,6 +1670,85 @@ async def main():
             },
             fallbacks=[CommandHandler('cancel', cancel)], allow_reentry=True, per_chat=True, per_user=True)
         application.add_handler(CommandHandler(['myid', 'id'], myid), group=-1)
+        application.add_handler(CallbackQueryHandler(ai_consent_callback, pattern=r'^ai_consent_(yes|no)
+        application.add_handler(CommandHandler('admin', admin), group=-1)
+        application.add_handler(CommandHandler('requests', requests_cmd), group=-1)
+        application.add_handler(CommandHandler('stats', stats_cmd), group=-1)
+        application.add_handler(conversation, group=0)
+        application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, ai_faq_message), group=0)
+        await application.initialize()
+        try:
+            await application.bot.set_my_commands([BotCommand('start', 'شروع ثبت درخواست و نوبت')])
+        except Exception:
+            log.exception('Could not register Telegram command menu; handlers remain active')
+        await application.start()
+        await application.bot.set_webhook(url=f'{BASE_URL}/{WEBHOOK_PATH}', secret_token=WEBHOOK_SECRET,
+                                          allowed_updates=Update.ALL_TYPES, drop_pending_updates=False)
+
+    app = web.Application(client_max_size=45 * 1024 * 1024)
+    app['telegram'] = application
+    app['public_booking_attempts'] = {}
+    app['public_ai_attempts'] = {}
+    app['web_login_attempts'] = {}
+    app.router.add_get('/', home_page)
+    app.router.add_get('/robots.txt', robots_page)
+    app.router.add_get('/sitemap.xml', sitemap_page)
+    app.router.add_get('/healthz', health)
+    app.router.add_get('/readyz', health)
+    if application:
+        app.router.add_post(f'/{WEBHOOK_PATH}', telegram_webhook)
+    app.router.add_get('/booking', booking_page)
+    app.router.add_get('/api/public/services', api_public_services)
+    app.router.add_get('/api/public/clinic', api_public_clinic)
+    app.router.add_post('/api/public/ai-chat', api_public_ai_chat)
+    app.router.add_get('/api/public/slots', api_public_slots)
+    app.router.add_post('/api/public/bookings', api_public_booking)
+    app.router.add_post('/api/public/bookings/files', api_public_uploads)
+    app.router.add_get('/api/sync/export', api_sync_export)
+    app.router.add_get('/api/sync/files/{fid}', api_sync_file)
+    app.router.add_get('/admin', admin_page)
+    app.router.add_post('/api/web/login', api_web_login)
+    app.router.add_get('/api/web/me', api_web_me)
+    app.router.add_post('/api/web/logout', api_web_logout)
+    app.router.add_get('/api/admin/stats', api_stats)
+    app.router.add_get('/api/admin/requests', api_requests)
+    app.router.add_post('/api/admin/requests/{rid}/status', api_update_status)
+    app.router.add_get('/api/admin/appointments', api_appointments)
+    app.router.add_post('/api/admin/appointments/{aid}/cancel', api_cancel_appointment)
+    app.router.add_get('/api/admin/services', api_services)
+    app.router.add_post('/api/admin/services', api_create_service)
+    app.router.add_delete('/api/admin/services/{key}', api_delete_service)
+    app.router.add_get('/api/admin/knowledge', api_admin_knowledge)
+    app.router.add_post('/api/admin/knowledge', api_admin_knowledge)
+    app.router.add_delete('/api/admin/knowledge/{kid}', api_delete_knowledge)
+    app.router.add_get('/api/admin/clinic', api_clinic_settings)
+    app.router.add_post('/api/admin/clinic', api_update_clinic_settings)
+    app.router.add_post('/api/admin/weekly-hours', api_update_weekly_hours)
+    app.router.add_post('/api/admin/hour-exceptions', api_upsert_hour_exception)
+    app.router.add_delete('/api/admin/hour-exceptions/{jdate}', api_delete_hour_exception)
+    app.router.add_post('/api/admin/services/{key}', api_update_service)
+    app.router.add_get('/api/admin/admins', api_admins)
+    app.router.add_post('/api/admin/admins', api_add_admin)
+    app.router.add_delete('/api/admin/admins/{uid}', api_remove_admin)
+
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, '0.0.0.0', PORT)
+    await site.start()
+    mode = 'web + Telegram' if application else 'independent web'
+    log.info('TimeBook %s service started on port %s', mode, PORT)
+    try:
+        await asyncio.Event().wait()
+    finally:
+        await runner.cleanup()
+        if application:
+            await application.stop()
+            await application.shutdown()
+
+
+if __name__ == '__main__':
+    asyncio.run(main())
+), group=-1)
         application.add_handler(CommandHandler('admin', admin), group=-1)
         application.add_handler(CommandHandler('requests', requests_cmd), group=-1)
         application.add_handler(CommandHandler('stats', stats_cmd), group=-1)
