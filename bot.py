@@ -1539,7 +1539,7 @@ async def ai_faq_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             InlineKeyboardButton('موافق نیستم', callback_data='ai_consent_no'),
         ]])
         await update.effective_message.reply_text(
-            'برای پاسخ‌گویی، متن پیام شما به سرویس هوش مصنوعی OpenAI ارسال می‌شود. '
+            'برای پاسخ‌گویی، متن پیام شما در سرور TimeBook پردازش می‌شود و به سرویس هوش مصنوعی خارجی ارسال نمی‌شود. '
             'لطفاً اطلاعات شخصی، شماره تماس یا جزئیات پزشکی ارسال نکنید. آیا موافقید؟',
             reply_markup=keyboard
         )
