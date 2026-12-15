@@ -73,8 +73,8 @@ footer{border-top:1px solid var(--line);padding:25px 0 34px;margin-top:54px;disp
 <button class="ai-chat-launch" id="aiChatLaunch" type="button">پرسش از دستیار</button>
 <section class="ai-chat" id="aiChat" aria-label="دستیار هوشمند مطب" hidden>
  <div class="ai-chat-head"><span>دستیار هوشمند مطب</span><button id="aiChatClose" type="button" aria-label="بستن">×</button></div>
- <div class="ai-chat-note">برای پاسخ‌گویی، متن پیام شما به OpenAI ارسال می‌شود. اطلاعات شخصی یا پزشکی نفرستید. دستیار تشخیص یا توصیه درمانی نمی‌دهد.</div>
- <div class="ai-chat-consent"><label><input id="aiChatConsent" type="checkbox"> با ارسال پیام به سرویس هوش مصنوعی موافقم.</label></div>
+ <div class="ai-chat-note">پیام شما فقط در سرور TimeBook پردازش می‌شود و به سرویس هوش مصنوعی خارجی ارسال نمی‌شود. اطلاعات شخصی یا پزشکی نفرستید. دستیار تشخیص یا توصیه درمانی نمی‌دهد.</div>
+ <div class="ai-chat-consent"><label><input id="aiChatConsent" type="checkbox"> با پردازش پیام در سرور TimeBook موافقم.</label></div>
  <div class="ai-chat-messages" id="aiChatMessages" aria-live="polite"><div class="ai-chat-msg bot">سلام. درباره خدمات، ساعات کاری، نشانی یا قوانین مطب سؤال کنید.</div></div>
  <form class="ai-chat-form" id="aiChatForm"><input id="aiChatInput" maxlength="1000" autocomplete="off" placeholder="پیام خود را بنویسید…" required><button id="aiChatSend" type="submit">ارسال</button></form>
 </section>
