@@ -1,6 +1,6 @@
 import unittest
 
-from ai_service import _select_knowledge
+from ai_service import _parse_slot_arguments, _select_knowledge
 
 
 class KnowledgeRetrievalTests(unittest.TestCase):
@@ -20,6 +20,15 @@ class KnowledgeRetrievalTests(unittest.TestCase):
         ]
         selected = _select_knowledge("ساعات کاری مطب", entries)
         self.assertEqual(selected[0]["title"], "ساعات کاری")
+
+    def test_parses_valid_slot_lookup_arguments(self):
+        service_key, jalali_date = _parse_slot_arguments('{"service_key":"cleaning","jalali_date":"1405/10/01"}')
+        self.assertEqual(service_key, "cleaning")
+        self.assertEqual(jalali_date, "1405/10/01")
+
+    def test_rejects_invalid_slot_lookup_date(self):
+        with self.assertRaises(ValueError):
+            _parse_slot_arguments('{"service_key":"cleaning","jalali_date":"tomorrow"}')
 
     def test_falls_back_to_small_subset_when_no_terms_match(self):
         entries = [{"title": f"عنوان {i}", "category": "عمومی", "content": "متن"} for i in range(12)]

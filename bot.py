@@ -922,6 +922,77 @@ async def api_public_services(request: web.Request):
     return web.json_response({'items': [dict(r) for r in rows]}, headers={'Cache-Control': 'public, max-age=60'})
 
 
+
+def ai_lookup_available_slots(service_key: str, raw_date: str) -> dict[str, Any]:
+    raw_date = normalize_digits(str(raw_date or '').strip())
+    service_key = str(service_key or '').strip()
+    if not re.fullmatch(r'14\d{2}/\d{2}/\d{2}', raw_date):
+        return {'ok': False, 'message': 'تاریخ شمسی معتبر نیست.'}
+    try:
+        jd = jdatetime.date(*map(int, raw_date.split('/')))
+    except ValueError:
+        return {'ok': False, 'message': 'تاریخ شمسی معتبر نیست.'}
+    normalized_date = f'{jd.year:04d}/{jd.month:02d}/{jd.day:02d}'
+    if jd < jalali_today():
+        return {'ok': True, 'service': '', 'date': normalized_date, 'available_times': [], 'message': 'تاریخ انتخابی گذشته است.'}
+
+    with db() as c:
+        service = c.execute(
+            'SELECT title,duration_min FROM services WHERE service_key=? AND enabled=1',
+            (service_key,),
+        ).fetchone()
+        if not service:
+            return {'ok': False, 'message': 'خدمت انتخاب‌شده در فهرست خدمات فعال نیست.'}
+        exception = c.execute(
+            'SELECT is_open,start_time,end_time FROM hour_exceptions WHERE jalali_date=?',
+            (normalized_date,),
+        ).fetchone()
+        if exception:
+            opened = bool(exception['is_open'])
+            start_time = exception['start_time'] or ''
+            end_time = exception['end_time'] or ''
+        else:
+            weekly = c.execute(
+                'SELECT is_open,start_time,end_time FROM weekly_hours WHERE weekday=?',
+                (jd.weekday(),),
+            ).fetchone()
+            opened = bool(weekly and weekly['is_open'])
+            start_time = weekly['start_time'] if weekly else ''
+            end_time = weekly['end_time'] if weekly else ''
+        booked = c.execute(
+            "SELECT start_minute,end_minute FROM appointments WHERE jalali_date=? AND status='confirmed'",
+            (normalized_date,),
+        ).fetchall()
+
+    if not opened:
+        return {'ok': True, 'service': service['title'], 'date': normalized_date,
+                'available_times': [], 'message': 'مطب در این روز تعطیل است.'}
+    duration = int(service['duration_min'])
+    try:
+        open_min, close_min = time_to_minute(start_time), time_to_minute(end_time)
+    except ValueError:
+        return {'ok': False, 'message': 'ساعات کاری این روز معتبر نیست.'}
+    busy = [(int(x['start_minute']), int(x['end_minute'])) for x in booked]
+    now = datetime.now(TZ)
+    now_min = now.hour * 60 + now.minute if jd == jalali_today() else -1
+    slots = []
+    for slot_start in range(open_min, close_min - duration + 1, 15):
+        slot_end = slot_start + duration
+        if jd == jalali_today() and slot_start <= now_min:
+            continue
+        if any(not (busy_end <= slot_start or busy_start >= slot_end) for busy_start, busy_end in busy):
+            continue
+        slots.append(minute_to_time(slot_start))
+    return {
+        'ok': True,
+        'service': service['title'],
+        'date': normalized_date,
+        'available_times': slots[:12],
+        'total_available': len(slots),
+        'message': 'زمان‌های آزاد از سامانه نوبت‌دهی خوانده شده‌اند.' if slots else 'برای این تاریخ زمان آزادی وجود ندارد.',
+    }
+
+
 async def api_public_slots(request: web.Request):
     service_key = request.query.get('service', '').strip()
     raw_date = normalize_digits(request.query.get('date', '').strip())
@@ -1350,13 +1421,13 @@ async def api_public_ai_chat(request: web.Request):
             'SELECT title,category,content FROM knowledge_entries WHERE enabled=1 ORDER BY category,title'
         ).fetchall()]
         services = [dict(r) for r in c.execute(
-            'SELECT title,duration_min FROM services WHERE enabled=1 ORDER BY title'
+            'SELECT service_key,title,duration_min FROM services WHERE enabled=1 ORDER BY title'
         ).fetchall()]
         hours = [dict(r) for r in c.execute(
             'SELECT weekday,is_open,start_time,end_time FROM weekly_hours ORDER BY weekday'
         ).fetchall()]
     try:
-        answer = await generate_ai_reply(message, history, clinic, knowledge, services, hours)
+        answer = await generate_ai_reply(message, history, clinic, knowledge, services, hours, ai_lookup_available_slots)
     except AIUnavailable:
         raise web.HTTPServiceUnavailable(text='سرویس پاسخ‌گویی موقتاً در دسترس نیست.')
     except Exception:
@@ -1491,13 +1562,13 @@ async def ai_faq_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             'SELECT title,category,content FROM knowledge_entries WHERE enabled=1 ORDER BY category,title'
         ).fetchall()]
         services = [dict(r) for r in c.execute(
-            'SELECT title,duration_min FROM services WHERE enabled=1 ORDER BY title'
+            'SELECT service_key,title,duration_min FROM services WHERE enabled=1 ORDER BY title'
         ).fetchall()]
         hours = [dict(r) for r in c.execute(
             'SELECT weekday,is_open,start_time,end_time FROM weekly_hours ORDER BY weekday'
         ).fetchall()]
     try:
-        answer = await generate_ai_reply(message, history, clinic, knowledge, services, hours)
+        answer = await generate_ai_reply(message, history, clinic, knowledge, services, hours, ai_lookup_available_slots)
     except Exception:
         log.exception('Telegram AI FAQ failed')
         await update.effective_message.reply_text('در حال حاضر امکان پاسخ‌گویی وجود ندارد. لطفاً با مطب تماس بگیرید.')
