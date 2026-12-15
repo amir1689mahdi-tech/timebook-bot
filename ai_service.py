@@ -8,6 +8,9 @@ import re
 from typing import Any
 
 import aiohttp
+from dotenv import load_dotenv
+
+load_dotenv()
 
 log = logging.getLogger("timebook.ai")
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "").strip()

@@ -1317,6 +1317,8 @@ async def api_clinic_settings(request: web.Request):
 
 
 async def api_public_ai_chat(request: web.Request):
+    if request.content_length and request.content_length > 16000:
+        raise web.HTTPRequestEntityTooLarge(max_size=16000, actual_size=request.content_length)
     if not AI_ENABLED:
         raise web.HTTPServiceUnavailable(text='دستیار هوشمند هنوز پیکربندی نشده است.')
     ip = request.remote or 'unknown'
