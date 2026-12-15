@@ -14,7 +14,7 @@ load_dotenv()
 
 log = logging.getLogger("timebook.ai")
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "").strip()
-OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-4.1-mini").strip()
+OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-6.3-astra").strip()
 AI_ENABLED = bool(OPENAI_API_KEY)
 API_URL = "https://api.openai.com/v1/responses"
 

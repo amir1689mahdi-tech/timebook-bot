@@ -20,7 +20,7 @@ services:
       - key: OPENAI_API_KEY
         sync: false
       - key: OPENAI_MODEL
-        value: gpt-4.1-mini
+        value: gpt-6.3-astra
       - key: SYNC_API_TOKEN
         sync: false
       - key: WORK_START
